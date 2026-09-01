@@ -6,7 +6,7 @@
 - Keep Lifecycle evaluation transport-independent and mutations conditional and backend-atomic.
 - Keep encryption keys out of command-line arguments, YAML, logs, metrics, and object metadata.
 - Never change a stored IAM file's format implicitly; format migrations are explicit operator actions.
-- Treat generated `.claude/rules/` files as ignored local mirrors; task notes remain tracked.
+- Keep `.claude/` out of the repository: the generated rule mirrors and the task journal are local working files, not deliverables.
 - Report unrelated upstream defects without mixing them into feature changes.
 
 ## Current State
