@@ -129,7 +129,9 @@ if $USE_SIDECAR; then
 	ENCRYPTION_SIDECAR_FLAG="--sidecar /tmp/encryptionsidecar"
 fi
 
-GOCOVERDIR=/tmp/encryption.covdata ./versitygw --cert "$PWD/cert.pem" --key "$PWD/key.pem" -p :7076 -a user -s pass --iam-dir /tmp/encryptioniam posix $ENCRYPTION_SIDECAR_FLAG --encryption-key-directory /tmp/encryptionkeys /tmp/encryptiongw &
+# The IAM store shares the object key ring here on purpose: it must derive
+# its own wrapping key rather than reuse the object one.
+GOCOVERDIR=/tmp/encryption.covdata ./versitygw --cert "$PWD/cert.pem" --key "$PWD/key.pem" -p :7076 -a user -s pass --iam-dir /tmp/encryptioniam --iam-encryption-key-directory /tmp/encryptionkeys --iam-encryption-required posix $ENCRYPTION_SIDECAR_FLAG --encryption-key-directory /tmp/encryptionkeys /tmp/encryptiongw &
 GW_ENCRYPTION_PID=$!
 
 sleep 1
@@ -144,6 +146,28 @@ if ! ./versitygw test --allow-insecure -a user -s pass -e https://127.0.0.1:7076
 	kill $GW_ENCRYPTION_PID
 	exit 1
 fi
+
+ECHO "Running the gateway IAM tests against the encrypted IAM store"
+if ! ./versitygw test --allow-insecure -a user -s pass -e https://127.0.0.1:7076 gw-iam; then
+	echo "IAM integration tests against the encrypted IAM store failed"
+	kill $GW_ENCRYPTION_PID
+	exit 1
+fi
+
+ECHO "Verifying that the IAM store holds no plaintext credentials"
+if ! ./versitygw utils iam-encryption status --dir /tmp/encryptioniam | grep -q '"Encrypted": true'; then
+	echo "IAM store is not encrypted"
+	kill $GW_ENCRYPTION_PID
+	exit 1
+fi
+
+for IAM_FILE in /tmp/encryptioniam/users.json /tmp/encryptioniam/users.json.backup; do
+	if grep -q "accessAccounts" "$IAM_FILE"; then
+		echo "$IAM_FILE contains plaintext account data"
+		kill $GW_ENCRYPTION_PID
+		exit 1
+	fi
+done
 
 kill $GW_ENCRYPTION_PID
 

@@ -7,7 +7,7 @@ RequiresMountsFor={{ nfs_mount_path }}
 [Service]
 Type=simple
 EnvironmentFile={{ versitygw_config_path }}/gateway.env
-ExecStart={{ versitygw_binary_path }} --port :{{ versitygw_nfs_port }} --lifecycle-interval 1s posix --disableotmp --disable-copy-file-range --versioning-dir {{ versitygw_nfs_version_root }} --encryption-key-directory {{ versitygw_key_path }} --lifecycle-archive-tier GLACIER={{ versitygw_nfs_archive_root }} {{ versitygw_nfs_root }}
+ExecStart={{ versitygw_binary_path }} --port :{{ versitygw_nfs_port }} --lifecycle-interval 1s --iam-dir {{ versitygw_nfs_iam_root }} --iam-encryption-key-directory {{ versitygw_key_path }} --iam-encryption-required posix --disableotmp --disable-copy-file-range --versioning-dir {{ versitygw_nfs_version_root }} --encryption-key-directory {{ versitygw_key_path }} --lifecycle-archive-tier GLACIER={{ versitygw_nfs_archive_root }} {{ versitygw_nfs_root }}
 Restart=on-failure
 RestartSec=1s
 NoNewPrivileges=true

@@ -53,6 +53,7 @@
     - "{{ versitygw_nfs_version_root }}"
     - "{{ versitygw_nfs_archive_root }}"
     - "{{ versitygw_scoutfs_archive_root }}"
+    - "{{ versitygw_nfs_iam_root }}"
   register: gateway_nfs_roots
 
 - name: Require all NFS gateway roots
@@ -70,6 +71,7 @@
   loop:
     - "{{ versitygw_scoutfs_root }}"
     - "{{ versitygw_scoutfs_version_root }}"
+    - "{{ versitygw_scoutfs_iam_root }}"
   run_once: true
 
 - name: Install gateway service units

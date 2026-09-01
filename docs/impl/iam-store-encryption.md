@@ -176,8 +176,17 @@ and one provider call per store version rather than per read — and a
 concurrency test exercises many readers against a writer under `-race`.
 `embedgw` covers the backend gating and the flat-field mapping.
 
-End to end, `versitygw test gw-iam` and `versitygw test iam` run against
-encrypted stores.
+End to end, `runtests.sh` runs the object encryption suite and the gateway IAM
+suite against a gateway whose IAM store is encrypted with the same key ring it
+uses for objects, then asserts that neither the store nor its backup contains
+plaintext account data. `versitygw test iam` covers the IAM API server's store
+the same way.
+
+What no single host can show — that the in-process cache does not hide another
+gateway's write on a distributed filesystem — is measured in
+[`tests/lab/`](../../tests/lab/README.md): gateways on separate nodes share an
+encrypted store on NFS and on ScoutFS, and the verification playbook requires a
+peer node to observe an account created elsewhere.
 
 ## Security Boundary
 

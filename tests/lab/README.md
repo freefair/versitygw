@@ -7,9 +7,10 @@
 
 This disposable development lab verifies behavior that cannot be represented
 faithfully in a single-container CI job: NFSv4.2 record-lock coordination,
-ScoutFS cross-node atomic-file contention, and leader-owned Lifecycle execution
-with native release/stage. It is not a runtime dependency and is not part of
-the normal CI suite.
+ScoutFS cross-node atomic-file contention, leader-owned Lifecycle execution
+with native release/stage, and an encrypted IAM store shared by gateways on
+different nodes. It is not a runtime dependency and is not part of the normal
+CI suite.
 
 ## Topology
 
@@ -70,6 +71,16 @@ interval-driven expiration, retention of the newest
 noncurrent version, local SSE-S3/KMS/DSSE round trips, range reads, encrypted
 copy and multipart upload, physical ciphertext, POSIX archive stubs, and
 ScoutFS offline extents with transparent S3 restore.
+
+Both gateway families run with an encrypted IAM store: the NFS gateways share
+one on the NFS export, the ScoutFS gateways share one on ScoutFS, and both
+refuse to start against a plaintext store. The playbook creates an account on
+node-a and requires a peer node to observe it through the shared file, which
+measures on a real distributed filesystem what a single host cannot show: that
+the in-process plaintext cache does not hide another gateway's write. It then
+requires both stores and their backups to be encrypted containers with no
+plaintext account data on disk. All nodes receive the same wrapping key, which
+a shared encrypted store requires.
 
 The cross-node NFS record-lock test runs with both gateway instances active.
 The NFS behavior probe then pauses the peer Lifecycle executor in an Ansible

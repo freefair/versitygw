@@ -169,6 +169,11 @@ and any gateway starting up.
   gateway sharing the directory therefore becomes visible within a second,
   which is well inside the account cache window (`--iam-cache-ttl`) that sits
   above it. Nothing decrypted is ever written back to disk.
+- **Every node needs the same wrapping key.** Gateways sharing an IAM
+  directory share one encrypted file, so they must share the key that opens it.
+  Distributing per-node keys leaves every gateway unable to read what the
+  others wrote. The [NFS and ScoutFS lab](../tests/lab/README.md) exercises
+  exactly this arrangement.
 - **Backups.** Copy the key directory and the IAM directory together, and keep
   them apart from each other in storage — a backup holding both is a backup of
   plaintext credentials.

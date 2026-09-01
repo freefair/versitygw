@@ -222,3 +222,97 @@
     - name: Require a complete ScoutFS live probe result
       ansible.builtin.assert:
         that: "'encryption=ok expiration=ok retention=ok transition_restore=ok' in scoutfs_live_probe.stdout"
+
+- name: Verify the shared encrypted IAM store across nodes
+  hosts: node-a
+  become: true
+  gather_facts: false
+  vars:
+    iam_stores:
+      # Each store is shared by the gateways of a different filesystem, so
+      # both the NFS and the ScoutFS path are measured, not assumed.
+      - name: nfs
+        directory: "{{ versitygw_nfs_iam_root }}"
+        port: "{{ versitygw_nfs_port }}"
+        peer: node-b
+      - name: scoutfs
+        directory: "{{ versitygw_scoutfs_iam_root }}"
+        port: "{{ versitygw_scoutfs_port }}"
+        peer: node-c
+  tasks:
+    - name: Remove a probe account left by an earlier run
+      ansible.builtin.shell:
+        cmd: >-
+          set -a; . {{ versitygw_config_path }}/gateway.env; set +a;
+          ROOT_ACCESS_KEY="${ROOT_ACCESS_KEY_ID}" ROOT_SECRET_KEY="${ROOT_SECRET_ACCESS_KEY}"
+          {{ versitygw_binary_path }} admin
+          --endpoint-url http://127.0.0.1:{{ item.port }}
+          delete-user --access {{ versitygw_iam_probe_access }}
+      loop: "{{ iam_stores }}"
+      loop_control:
+        label: "{{ item.name }}"
+      register: iam_probe_cleanup
+      failed_when: false
+      changed_when: false
+
+    - name: Create the probe account on node-a
+      ansible.builtin.shell:
+        cmd: >-
+          set -a; . {{ versitygw_config_path }}/gateway.env; set +a;
+          ROOT_ACCESS_KEY="${ROOT_ACCESS_KEY_ID}" ROOT_SECRET_KEY="${ROOT_SECRET_ACCESS_KEY}"
+          {{ versitygw_binary_path }} admin
+          --endpoint-url http://127.0.0.1:{{ item.port }}
+          create-user --access {{ versitygw_iam_probe_access }}
+          --secret {{ versitygw_iam_probe_secret }} --role user
+      loop: "{{ iam_stores }}"
+      loop_control:
+        label: "{{ item.name }}"
+      no_log: true
+      changed_when: true
+
+    - name: Require the peer node to observe the write through the shared store
+      ansible.builtin.shell:
+        cmd: >-
+          set -a; . {{ versitygw_config_path }}/gateway.env; set +a;
+          ROOT_ACCESS_KEY="${ROOT_ACCESS_KEY_ID}" ROOT_SECRET_KEY="${ROOT_SECRET_ACCESS_KEY}"
+          {{ versitygw_binary_path }} admin
+          --endpoint-url http://127.0.0.1:{{ item.port }} list-users
+      loop: "{{ iam_stores }}"
+      loop_control:
+        label: "{{ item.name }}"
+      delegate_to: "{{ item.peer }}"
+      register: iam_peer_accounts
+      until: versitygw_iam_probe_access in iam_peer_accounts.stdout
+      retries: 10
+      delay: 1
+      changed_when: false
+
+    - name: Require every shared store and backup to be encrypted
+      ansible.builtin.command:
+        argv:
+          - "{{ versitygw_binary_path }}"
+          - utils
+          - iam-encryption
+          - status
+          - --dir
+          - "{{ item.directory }}"
+      loop: "{{ iam_stores }}"
+      loop_control:
+        label: "{{ item.name }}"
+      register: iam_store_status
+      changed_when: false
+      failed_when: >-
+        iam_store_status.rc != 0
+        or '"Encrypted": false' in iam_store_status.stdout
+        or '"Encrypted": true' not in iam_store_status.stdout
+
+    - name: Require no plaintext account data on disk
+      ansible.builtin.command:
+        argv: [grep, -rl, accessAccounts, "{{ item.directory }}"]
+      loop: "{{ iam_stores }}"
+      loop_control:
+        label: "{{ item.name }}"
+      register: iam_plaintext_scan
+      changed_when: false
+      # grep exits 1 when it finds nothing, which is the outcome required here.
+      failed_when: iam_plaintext_scan.rc != 1

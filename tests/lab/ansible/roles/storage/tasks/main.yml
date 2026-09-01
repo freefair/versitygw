@@ -70,6 +70,7 @@
     - nfs-versions
     - nfs-archive
     - scoutfs-archive
+    - nfs-iam
 
 - name: Install the restricted NFS export
   ansible.builtin.template:

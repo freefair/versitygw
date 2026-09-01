@@ -19,10 +19,16 @@ versitygw_nfs_port: 7070
 versitygw_nfs_root: /mnt/nfs/versitygw/nfs-data
 versitygw_nfs_version_root: /mnt/nfs/versitygw/nfs-versions
 versitygw_nfs_archive_root: /mnt/nfs/versitygw/nfs-archive
+versitygw_nfs_iam_root: /mnt/nfs/versitygw/nfs-iam
 versitygw_scoutfs_port: 7071
 versitygw_scoutfs_root: /mnt/scoutfs/versitygw/scoutfs-data
 versitygw_scoutfs_version_root: /mnt/scoutfs/versitygw/scoutfs-versions
 versitygw_scoutfs_archive_root: /mnt/nfs/versitygw/scoutfs-archive
+versitygw_scoutfs_iam_root: /mnt/scoutfs/versitygw/scoutfs-iam
+# Account used to observe one gateway's IAM write from another node. Its
+# secret is a lab artifact and never leaves the disposable environment.
+versitygw_iam_probe_access: lab-iam-probe
+versitygw_iam_probe_secret: lab-iam-probe-secret
 scoutfs_meta_device: >-
   /dev/disk/by-path/ip-{{ lab_storage_ip }}:3260-iscsi-{{ scoutfs_target_iqn }}-lun-0
 scoutfs_data_device: >-
