@@ -7,7 +7,8 @@
 - [Rotation and recovery](#rotation-and-recovery)
 
 The same key ring and container format also encrypt the file-backed IAM stores
-at rest; see [IAM Store Encryption](iam-encryption.md).
+at rest; see [IAM Store Encryption](iam-encryption.md). On Kubernetes, the
+[Helm chart](../chart/README.md#encryption) provisions the key ring for both.
 
 VersityGW validates Amazon S3 encryption requests at the S3 boundary and passes
 an explicit encryption intent to the selected backend. The backend owns the
@@ -46,6 +47,13 @@ Encrypted browser POST requests use a one-request AES-256-GCM spool to determine
 the exact file-part length before backend publication. Only ciphertext reaches
 temporary storage, its key exists only in process memory, and POSIX unlinks the
 open temporary file immediately so a crash does not leave a named spool.
+
+The spool lands in the operating system's temporary directory (`TMPDIR`, by
+default `/tmp`), which must be writable and large enough for the biggest
+browser upload the deployment accepts. A gateway running on a read-only root
+filesystem needs a writable mount there, otherwise those POSTs fail with an
+internal error. No other request path spools: PUT, copy, and multipart uploads
+encrypt while streaming to the backend.
 
 ## Local key ring
 

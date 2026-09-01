@@ -130,6 +130,21 @@ auth:
   # Root secret access key (used when existingSecret is empty)
   secretKey: ""
 
+# --- Local encryption key ring ---
+# Wrapping keys shared by object server-side encryption and the file-backed
+# IAM stores. The chart copies them out of the Secret into a private in-memory
+# directory before the gateway starts: a Secret volume presents symlinks in a
+# directory with wider permissions, which the key-ring validation rejects.
+encryption:
+  # Name of an existing Secret holding the wrapping keys. Create it from keys
+  # generated with "versitygw utils encryption-key generate" (see the chart
+  # README). Key material never belongs in values.yaml, so there is no
+  # in-chart creation path.
+  existingSecret: ""
+  # Directory the gateway reads the prepared keys from. Backed by an in-memory
+  # emptyDir, so key material never reaches disk.
+  keyDirectory: /etc/versitygw/keys
+
 # --- Versity Gateway server configuration ---
 gateway:
   # -- Backend configuration --
@@ -181,6 +196,43 @@ gateway:
   corsAllowOrigin: ""
   # Disable strict S3 bucket naming validation.
   disableStrictBucketNames: false
+
+  # Size limit of the in-memory /tmp volume mounted when
+  # securityContext.readOnlyRootFilesystem is true. Encrypted browser POST
+  # uploads spool their body there, so it must exceed the largest such upload.
+  tmpSizeLimit: 1Gi
+
+  # -- Object server-side encryption --
+  # Requires the posix, scoutfs, or azure backend and encryption.existingSecret.
+  # The s3 backend passes encryption headers through to the upstream service
+  # instead, and needs nothing here.
+  encryption:
+    enabled: false
+    # Local key ID to write with. Empty uses the key directory's "active" file.
+    activeKey: ""
+    # SSE-KMS provider: "local" (default, uses the local key ring) or "aws".
+    # A local key ring is required either way, because SSE-S3 always wraps
+    # with it.
+    kmsProvider: ""
+    # AWS KMS key ID or alias. Requires kmsProvider: aws.
+    kmsKeyId: ""
+    # Maximum duration of a single AWS KMS call.
+    kmsTimeout: 10s
+
+  # -- S3 Lifecycle --
+  lifecycle:
+    enabled: false
+    # Interval between Lifecycle scans. A catch-up scan also runs at startup.
+    interval: 1h
+    # Evaluate rules without mutating objects.
+    dryRun: false
+    # Archive roots for POSIX/ScoutFS transitions, mounted from the data
+    # volume. Requires the posix or scoutfs backend.
+    archiveTiers: []
+    #  - storageClass: GLACIER
+    #    path: /mnt/archive/glacier
+    #    # Optional; defaults to archive/<lowercased storage class>.
+    #    subPath: archive/glacier
 
 # --- Admin API server ---
 admin:
@@ -331,6 +383,26 @@ iam:
   # Enable IAM-specific debug output (independent of gateway.logLevel).
   debug: false
 
+  # -- IAM store encryption at rest (iam.type: internal) --
+  # The flat-file store holds S3 secret keys, which SigV4 needs in plaintext at
+  # request time, so they cannot be hashed. Encrypting the file protects them
+  # in backups, snapshots, and copies of the data volume.
+  encryption:
+    enabled: false
+    # Local key ID to write with. Empty uses the key directory's "active" file.
+    activeKey: ""
+    # Key provider: "local" (default, uses encryption.existingSecret) or
+    # "aws", which needs no local key ring.
+    kmsProvider: ""
+    # AWS KMS key ID or alias. Required for kmsProvider: aws.
+    kmsKeyId: ""
+    # Maximum duration of a single AWS KMS call.
+    kmsTimeout: 10s
+    # Refuse to start against a plaintext store. Set false only while
+    # migrating an existing plaintext store with
+    # "versitygw utils iam-encryption encrypt".
+    required: true
+
   # --- standalone (iam.type: standalone) ---
   standalone:
     # Private endpoint of the standalone IAM service: a "host:port" TCP
@@ -422,6 +494,20 @@ iamServer:
   tls:
     enabled: false
     secretName: ""
+
+  # -- IAM store encryption at rest (iamServer.storage.type: internal) --
+  # Same mechanism as iam.encryption above, for the standalone IAM API
+  # server's own user database.
+  encryption:
+    enabled: false
+    activeKey: ""
+    # "local" (default, uses encryption.existingSecret) or "aws".
+    kmsProvider: ""
+    # AWS KMS key ID or alias. Required for kmsProvider: aws.
+    kmsKeyId: ""
+    kmsTimeout: 10s
+    # Refuse to start against a plaintext store.
+    required: true
 
   # -- Storage backend --
   storage:

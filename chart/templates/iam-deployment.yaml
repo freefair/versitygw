@@ -1,4 +1,5 @@
 {{- $iamServer := .Values.iamServer | default dict -}}
+{{- $iamServerKMS := lower (trim (.Values.iamServer.encryption.kmsProvider | default "")) -}}
 {{- if ($iamServer.enabled | default false) }}
 {{- $iamServerAuth := .Values.iamServer.auth | default dict -}}
 {{- if not (or (eq .Values.iamServer.storage.type "internal") (eq .Values.iamServer.storage.type "vault")) }}
@@ -24,6 +25,24 @@
 {{- end }}
 {{- if and .Values.iamServer.tls.enabled (not .Values.iamServer.tls.secretName) }}
   {{- fail "iamServer.tls.secretName is required when iamServer.tls.enabled=true" }}
+{{- end }}
+{{- if and .Values.iamServer.encryption.enabled (ne .Values.iamServer.storage.type "internal") }}
+  {{- fail "iamServer.encryption applies to iamServer.storage.type=internal only; Vault stores its own data" }}
+{{- end }}
+{{- if and .Values.iamServer.encryption.enabled (ne $iamServerKMS "aws") (not .Values.encryption.existingSecret) }}
+  {{- fail "iamServer.encryption.enabled requires encryption.existingSecret unless iamServer.encryption.kmsProvider=aws" }}
+{{- end }}
+{{- if not (has $iamServerKMS (list "" "local" "aws")) }}
+  {{- fail "iamServer.encryption.kmsProvider must be either local or aws" }}
+{{- end }}
+{{- if and .Values.iamServer.encryption.kmsKeyId (ne $iamServerKMS "aws") }}
+  {{- fail "iamServer.encryption.kmsKeyId requires iamServer.encryption.kmsProvider=aws" }}
+{{- end }}
+{{- if and (eq $iamServerKMS "aws") (not .Values.iamServer.encryption.kmsKeyId) }}
+  {{- fail "iamServer.encryption.kmsProvider=aws requires iamServer.encryption.kmsKeyId; without it AWS KMS falls back to the S3-managed alias, which the gateway cannot use" }}
+{{- end }}
+{{- if and .Values.iamServer.encryption.activeKey (eq $iamServerKMS "aws") }}
+  {{- fail "iamServer.encryption.activeKey applies to the local provider only" }}
 {{- end }}
 {{- if not (or (eq .Values.iamServer.logLevel "silent") (eq .Values.iamServer.logLevel "debug") (eq .Values.iamServer.logLevel "unsafe")) }}
   {{- fail "iamServer.logLevel must be one of silent, debug, or unsafe" }}
@@ -77,6 +96,14 @@ spec:
       automountServiceAccountToken: false
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      {{- if include "versitygw.iamServerEncryptionKeyRequired" . }}
+      initContainers:
+        {{- include "versitygw.encryptionKeyInitContainer" (dict
+            "root" .
+            "image" (printf "%s:%s" (.Values.iamServer.image.repository | default .Values.image.repository) (.Values.iamServer.image.tag | default .Values.image.tag))
+            "pullPolicy" (.Values.iamServer.image.pullPolicy | default .Values.image.pullPolicy)
+            "resources" .Values.iamServer.resources) | nindent 8 }}
+      {{- end }}
       containers:
         - name: iam-server
           image: "{{ .Values.iamServer.image.repository | default .Values.image.repository }}:{{ .Values.iamServer.image.tag | default .Values.image.tag }}"
@@ -95,6 +122,33 @@ spec:
                 secretKeyRef:
                   name: {{ include "versitygw.iamServerCredentialsSecretName" . }}
                   key: rootSecretAccessKey
+            {{- if .Values.iamServer.encryption.enabled }}
+            # IAM store encryption at rest
+            {{- if ne $iamServerKMS "aws" }}
+            - name: VGW_IAM_ENCRYPTION_KEY_DIRECTORY
+              value: {{ include "versitygw.encryptionKeyDirectory" . | quote }}
+            {{- end }}
+            {{- if .Values.iamServer.encryption.activeKey }}
+            - name: VGW_IAM_ENCRYPTION_ACTIVE_KEY
+              value: {{ .Values.iamServer.encryption.activeKey | quote }}
+            {{- end }}
+            {{- if .Values.iamServer.encryption.kmsProvider }}
+            - name: VGW_IAM_ENCRYPTION_KMS_PROVIDER
+              value: {{ .Values.iamServer.encryption.kmsProvider | quote }}
+            {{- end }}
+            {{- if .Values.iamServer.encryption.kmsKeyId }}
+            - name: VGW_IAM_ENCRYPTION_KMS_KEY_ID
+              value: {{ .Values.iamServer.encryption.kmsKeyId | quote }}
+            {{- end }}
+            {{- if .Values.iamServer.encryption.kmsTimeout }}
+            - name: VGW_IAM_ENCRYPTION_KMS_TIMEOUT
+              value: {{ .Values.iamServer.encryption.kmsTimeout | quote }}
+            {{- end }}
+            {{- if .Values.iamServer.encryption.required }}
+            - name: VGW_IAM_ENCRYPTION_REQUIRED
+              value: "true"
+            {{- end }}
+            {{- end }}
             - name: VGW_PORT
               value: ":{{ .Values.iamServer.port }}"
             - name: VGW_HEALTH
@@ -266,6 +320,9 @@ spec:
               mountPath: /certs
               readOnly: true
             {{- end }}
+            {{- if include "versitygw.iamServerEncryptionKeyRequired" . }}
+            {{- include "versitygw.encryptionKeyMounts" . | nindent 12 }}
+            {{- end }}
       volumes:
         {{- if eq .Values.iamServer.storage.type "internal" }}
         - name: data
@@ -287,6 +344,9 @@ spec:
           secret:
             secretName: {{ .Values.iamServer.tls.secretName }}
             defaultMode: 0440
+        {{- end }}
+        {{- if include "versitygw.iamServerEncryptionKeyRequired" . }}
+        {{- include "versitygw.encryptionKeyVolumes" . | nindent 8 }}
         {{- end }}
 
       {{- with .Values.iamServer.nodeSelector }}

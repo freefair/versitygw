@@ -9,7 +9,8 @@
 VersityGW implements Amazon S3 Lifecycle configuration CRUD and automatic rule
 execution. The gateway evaluates rules at startup and on the interval selected
 with `--lifecycle-interval`. `--lifecycle-dry-run` records eligible work without
-mutating objects.
+mutating objects. On Kubernetes, the [Helm chart](../chart/README.md) exposes
+both settings and the archive tiers as `gateway.lifecycle.*`.
 
 ## Supported behavior
 

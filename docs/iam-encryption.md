@@ -185,5 +185,9 @@ and any gateway starting up.
   written to `users.json`. Passing them as command-line flags exposes them in
   `ps`; use the environment variables.
 
+On Kubernetes, the Helm chart wires all of this up — including the init
+container that gives the key directory the ownership and permissions a Secret
+volume cannot provide. See the [chart README](../chart/README.md#encryption).
+
 See [S3 Server-Side Encryption](s3-encryption.md) for object encryption, which
 shares the key ring and the container format.

@@ -217,3 +217,101 @@ Service's private port.
 {{- printf "%s:%d" (include "versitygw.iamServerPrivateServiceFullname" .) (.Values.iamServer.private.port | int) }}
 {{- end }}
 {{- end }}
+
+{{/*
+Whether the gateway pod needs the local key ring. Object encryption always
+does, because SSE-S3 wraps with a local key even when SSE-KMS uses AWS. The
+IAM store needs it unless it is wrapped by AWS KMS, which takes no local key.
+*/}}
+{{- define "versitygw.encryptionKeyRequired" -}}
+{{- $iamLocal := and .Values.iam.encryption.enabled (ne (lower (trim (.Values.iam.encryption.kmsProvider | default ""))) "aws") -}}
+{{- if or .Values.gateway.encryption.enabled $iamLocal -}}
+true
+{{- end }}
+{{- end }}
+
+{{/*
+The same question for the standalone IAM API server Deployment.
+*/}}
+{{- define "versitygw.iamServerEncryptionKeyRequired" -}}
+{{- if and .Values.iamServer.encryption.enabled (ne (lower (trim (.Values.iamServer.encryption.kmsProvider | default ""))) "aws") -}}
+true
+{{- end }}
+{{- end }}
+
+{{/*
+Volumes carrying the local wrapping keys. The Secret is mounted read-only as a
+source, and the directory the gateway actually reads is an in-memory emptyDir:
+a Secret volume presents ..data symlinks in a tmpfs directory with wider
+permissions, which the key-ring validation rejects outright. Key material
+therefore never reaches disk, and the copy below makes the permissions the
+ones the gateway requires.
+*/}}
+{{- define "versitygw.encryptionKeyVolumes" -}}
+- name: encryption-key-source
+  secret:
+    secretName: {{ .Values.encryption.existingSecret }}
+    defaultMode: 0400
+- name: encryption-keys
+  emptyDir:
+    medium: Memory
+    sizeLimit: 1Mi
+{{- end }}
+
+{{/*
+The prepared key directory the gateway reads. It is a subdirectory of the
+mounted volume, not the mount point itself: Kubernetes creates the volume root
+owned by root, so a container running as a non-root user cannot chmod it to
+the 0700 the key-ring validation requires. A directory the init container
+creates itself belongs to that user and can be.
+*/}}
+{{- define "versitygw.encryptionKeyDirectory" -}}
+{{- printf "%s/ring" .Values.encryption.keyDirectory }}
+{{- end }}
+
+{{/*
+Mounts for the prepared key directory inside the gateway container.
+*/}}
+{{- define "versitygw.encryptionKeyMounts" -}}
+- name: encryption-keys
+  mountPath: {{ .Values.encryption.keyDirectory }}
+  readOnly: true
+{{- end }}
+
+{{/*
+The init container that publishes the wrapping keys with the ownership and
+permissions the key ring validation demands: a 0700 directory owned by the
+gateway user, holding 0600 regular files and no symlinks. It runs with the
+gateway's own securityContext, so the copied files belong to the user that
+later reads them.
+*/}}
+{{- define "versitygw.encryptionKeyInitContainer" -}}
+{{- $root := .root -}}
+{{- with $root -}}
+- name: prepare-encryption-keys
+  image: {{ $.image | quote }}
+  imagePullPolicy: {{ $.pullPolicy }}
+  command:
+    - /bin/sh
+    - -ec
+    - |
+      ring={{ include "versitygw.encryptionKeyDirectory" . }}
+      mkdir -p "${ring}"
+      # The glob deliberately skips the Secret volume's hidden ..data
+      # entries and copies only the visible keys, dereferenced into regular
+      # files.
+      cp -L /etc/versitygw/key-source/* "${ring}/"
+      chmod 0700 "${ring}"
+      chmod 0600 "${ring}"/*
+  securityContext:
+    {{- toYaml .Values.securityContext | nindent 4 }}
+  resources:
+    {{- toYaml $.resources | nindent 4 }}
+  volumeMounts:
+    - name: encryption-key-source
+      mountPath: /etc/versitygw/key-source
+      readOnly: true
+    - name: encryption-keys
+      mountPath: {{ .Values.encryption.keyDirectory }}
+{{- end }}
+{{- end }}

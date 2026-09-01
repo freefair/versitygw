@@ -109,6 +109,73 @@ gateway:
 | **NetworkPolicy** | `networkPolicy.enabled=true` — restricts ingress to selected pods/namespaces; allows all egress |
 | **Debug logging** | `gateway.logLevel` — `silent` (default), `debug` (request/response logging, secrets masked), or `unsafe` (unmasked, local troubleshooting only) |
 | **Scheduling** | `nodeSelector`, `affinity`, `tolerations`, and `topologySpreadConstraints` — control pod placement and spread replicas across nodes/zones for high availability |
+| **Object encryption** | `gateway.encryption.enabled=true` — server-side encryption for the posix, scoutfs, and azure backends; requires `encryption.existingSecret` — see [Encryption](#encryption) below |
+| **IAM store encryption** | `iam.encryption.enabled=true` (and `iamServer.encryption.enabled=true`) — encrypts the flat-file IAM database at rest — see [Encryption](#encryption) below |
+| **S3 Lifecycle** | `gateway.lifecycle.enabled=true` — periodic expiration and transition scans; `gateway.lifecycle.archiveTiers` maps storage classes to archive roots on the data volume |
+
+## Encryption
+
+Object server-side encryption and IAM store encryption share one local key
+ring. Keys are 256-bit wrapping keys created with the project CLI:
+
+```bash
+install -d -m 700 keys
+versitygw utils encryption-key generate --directory keys --key-id 2026-01 --activate
+kubectl create secret generic versitygw-keys \
+  --from-file=2026-01.key=keys/2026-01.key \
+  --from-file=active=keys/active
+```
+
+Reference that Secret and switch on the features you need:
+
+```yaml
+encryption:
+  existingSecret: versitygw-keys
+
+gateway:
+  encryption:
+    enabled: true
+
+iam:
+  enabled: true
+  type: internal
+  encryption:
+    enabled: true
+```
+
+The chart never creates key material itself: keys in `values.yaml` would end
+up in Git and in `helm get values`. Only `existingSecret` is supported.
+
+**Why an init container appears.** The gateway validates its key directory
+before use — it must be `0700`, owned by the running user, and contain no
+symlinks. A Secret volume satisfies none of that: it presents `..data`
+symlinks inside a directory with wider permissions. The chart therefore mounts
+the Secret read-only as a source and has an init container copy the keys into
+an in-memory `emptyDir` with the required ownership and permissions. Key
+material never touches disk.
+
+**A writable `/tmp`.** An encrypted browser POST (an HTML form upload) has to
+spool the request body to a temporary file before the part's exact length is
+known. With the chart's default `securityContext.readOnlyRootFilesystem=true`
+those uploads would fail with HTTP 500, so the chart mounts a memory-backed
+`/tmp` whenever the root filesystem is read-only. Size it with
+`gateway.tmpSizeLimit` (default `1Gi`) — it must exceed the largest browser
+upload you expect. No other request path needs it: regular `PutObject` and
+multipart uploads stream straight to the backend.
+
+**AWS KMS.** `gateway.encryption.kmsProvider=aws` still needs the local key
+ring, because SSE-S3 always wraps with a local key. `iam.encryption` and
+`iamServer.encryption` with `kmsProvider=aws` need no key ring at all, and the
+chart then mounts no Secret. Both require an explicit `kmsKeyId`; the
+gateway's AWS credentials come from your cluster's usual mechanism (IRSA,
+Workload Identity, or `extraEnv`).
+
+**Migrating an existing deployment.** A gateway never converts a store it did
+not create — that would lock out every other gateway sharing the directory.
+Set `iam.encryption.required=false` for the first rollout, convert the store
+with `versitygw utils iam-encryption encrypt` (for example through
+`kubectl exec`), then set it back to `true`. See the
+[IAM store encryption guide](../docs/iam-encryption.md).
 
 ## Standalone IAM Service
 

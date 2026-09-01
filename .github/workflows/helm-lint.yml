@@ -35,3 +35,67 @@ jobs:
             helm lint chart/ --strict --set auth.existingSecret=root-credentials ${scenario}
             echo "::endgroup::"
           done
+
+      - name: Lint encryption and Lifecycle configurations
+        run: |
+          scenarios=(
+            # object encryption with the local key ring
+            "--set encryption.existingSecret=versitygw-keys --set gateway.encryption.enabled=true --set gateway.encryption.activeKey=2026-01"
+            # object encryption with AWS KMS, which still needs the local ring for SSE-S3
+            "--set encryption.existingSecret=versitygw-keys --set gateway.encryption.enabled=true --set gateway.encryption.kmsProvider=aws --set gateway.encryption.kmsKeyId=alias/versitygw"
+            # encrypted internal IAM store
+            "--set encryption.existingSecret=versitygw-keys --set iam.enabled=true --set iam.type=internal --set iam.encryption.enabled=true"
+            # encrypted internal IAM store wrapped by AWS KMS, needing no local ring
+            "--set iam.enabled=true --set iam.type=internal --set iam.encryption.enabled=true --set iam.encryption.kmsProvider=aws --set iam.encryption.kmsKeyId=alias/versitygw-iam"
+            # encrypted IAM API server database
+            "--set encryption.existingSecret=versitygw-keys --set iamServer.enabled=true --set iamServer.encryption.enabled=true --set iamServer.private.certificate.existingSecret=iam-server-tls"
+            # Lifecycle with a POSIX archive tier
+            "--set gateway.lifecycle.enabled=true --set gateway.lifecycle.interval=15m --set gateway.lifecycle.archiveTiers[0].storageClass=GLACIER --set gateway.lifecycle.archiveTiers[0].path=/mnt/archive/glacier"
+            # everything at once
+            "--set encryption.existingSecret=versitygw-keys --set gateway.encryption.enabled=true --set iam.enabled=true --set iam.type=internal --set iam.encryption.enabled=true --set gateway.lifecycle.enabled=true --set gateway.lifecycle.archiveTiers[0].storageClass=GLACIER --set gateway.lifecycle.archiveTiers[0].path=/mnt/archive/glacier"
+          )
+
+          for scenario in "${scenarios[@]}"; do
+            echo "::group::helm lint --set ${scenario}"
+            # shellcheck disable=SC2086
+            helm lint chart/ --strict --set auth.existingSecret=root-credentials ${scenario}
+            echo "::endgroup::"
+          done
+
+      - name: Reject invalid encryption and Lifecycle configurations
+        run: |
+          # Each scenario must be refused at render time. A guard that silently
+          # stops matching would otherwise only surface as a failing pod.
+          scenarios=(
+            # encryption without a key source
+            "--set gateway.encryption.enabled=true"
+            # object encryption on backends that have no gateway-owned envelope
+            "--set encryption.existingSecret=versitygw-keys --set gateway.encryption.enabled=true --set gateway.backend.type=s3"
+            "--set encryption.existingSecret=versitygw-keys --set gateway.encryption.enabled=true --set gateway.backend.type=plugin"
+            # KMS key without the aws provider, and the aws provider without a key
+            "--set encryption.existingSecret=versitygw-keys --set gateway.encryption.enabled=true --set gateway.encryption.kmsKeyId=alias/versitygw"
+            "--set encryption.existingSecret=versitygw-keys --set gateway.encryption.enabled=true --set gateway.encryption.kmsProvider=aws"
+            # IAM backends that keep their own store
+            "--set encryption.existingSecret=versitygw-keys --set iam.enabled=true --set iam.type=standalone --set iam.standalone.endpoint=iam:7070 --set iam.standalone.certificate.existingSecret=iam-client-tls --set iam.encryption.enabled=true"
+            "--set encryption.existingSecret=versitygw-keys --set iamServer.enabled=true --set iamServer.private.enabled=false --set iamServer.storage.type=vault --set iamServer.storage.vault.endpointUrl=https://vault:8200 --set iamServer.encryption.enabled=true"
+            # a local active key means nothing once AWS KMS wraps the IAM store
+            "--set iam.enabled=true --set iam.encryption.enabled=true --set iam.encryption.kmsProvider=aws --set iam.encryption.kmsKeyId=alias/versitygw-iam --set iam.encryption.activeKey=2026-01"
+            # a KMS provider the gateway does not know, which would only
+            # surface as a crash loop
+            "--set encryption.existingSecret=versitygw-keys --set gateway.encryption.enabled=true --set gateway.encryption.kmsProvider=vault"
+            "--set iam.enabled=true --set iam.encryption.enabled=true --set iam.encryption.kmsProvider=awss --set encryption.existingSecret=versitygw-keys"
+            "--set encryption.existingSecret=versitygw-keys --set iamServer.enabled=true --set iamServer.private.certificate.existingSecret=iam-server-tls --set iamServer.encryption.enabled=true --set iamServer.encryption.kmsProvider=local2"
+            # archive tiers need a filesystem backend
+            "--set gateway.lifecycle.enabled=true --set gateway.backend.type=azure --set gateway.lifecycle.archiveTiers[0].storageClass=GLACIER --set gateway.lifecycle.archiveTiers[0].path=/mnt/archive/glacier"
+          )
+
+          for scenario in "${scenarios[@]}"; do
+            echo "::group::helm template ${scenario}"
+            # shellcheck disable=SC2086
+            if helm template chart/ --set auth.existingSecret=root-credentials ${scenario} >/dev/null 2>&1; then
+              echo "::error::configuration rendered but should have been rejected: ${scenario}"
+              exit 1
+            fi
+            echo "rejected as expected"
+            echo "::endgroup::"
+          done

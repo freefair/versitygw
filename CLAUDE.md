@@ -15,6 +15,8 @@ Lifecycle and Encryption are implemented for POSIX, ScoutFS, Azure, and S3Proxy 
 
 The file-backed IAM stores (`users.json`, `iam.json`) support optional encryption at rest through the same key providers and container format, with the decrypted store cached in process memory for a bounded window and revalidated against the file's bytes. Existing plaintext stores stay plaintext until migrated with `versitygw utils iam-encryption`.
 
+The Helm chart carries all three features: object encryption, IAM store encryption, and Lifecycle. Wrapping keys reach the pod through an init container that copies them out of a Secret volume, because the key-ring validation rejects that volume's symlinks and permissions.
+
 ## Documentation
 
 - [Lifecycle and Encryption inventory](docs/impl/s3-lifecycle-encryption-inventory.md)
@@ -24,4 +26,5 @@ The file-backed IAM stores (`users.json`, `iam.json`) support optional encryptio
 - [Encryption operation guide](docs/s3-encryption.md)
 - [IAM store encryption guide](docs/iam-encryption.md)
 - [IAM store encryption implementation](docs/impl/iam-store-encryption.md)
+- [Helm chart](chart/README.md)
 - [NFS and ScoutFS verification lab](tests/lab/README.md)

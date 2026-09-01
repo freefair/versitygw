@@ -1,4 +1,6 @@
 {{- $gatewayLogLevel := default "silent" .Values.gateway.logLevel -}}
+{{- $gatewayKMS := lower (trim (.Values.gateway.encryption.kmsProvider | default "")) -}}
+{{- $iamKMS := lower (trim (.Values.iam.encryption.kmsProvider | default "")) -}}
 {{- $iamServer := .Values.iamServer | default dict -}}
 {{- $iamServerEnabled := $iamServer.enabled | default false -}}
 {{- $iamServerPrivate := $iamServer.private | default dict -}}
@@ -30,6 +32,42 @@
 {{- end }}
 {{- if and .Values.gateway.backend.versioningDir (not (or (eq .Values.gateway.backend.type "posix") (eq .Values.gateway.backend.type "scoutfs"))) }}
   {{- fail "gateway.backend.versioningDir is only supported with the posix and scoutfs backends" }}
+{{- end }}
+{{- if and .Values.gateway.encryption.enabled (not .Values.encryption.existingSecret) }}
+  {{- fail "gateway.encryption.enabled requires encryption.existingSecret; generate keys with \"versitygw utils encryption-key generate\" and load them into a Secret" }}
+{{- end }}
+{{- if and .Values.gateway.encryption.enabled (or (eq .Values.gateway.backend.type "s3") (eq .Values.gateway.backend.type "plugin")) }}
+  {{- fail "gateway.encryption is only supported with the posix, scoutfs, and azure backends; the s3 backend passes encryption through to the upstream service" }}
+{{- end }}
+{{- if not (has $gatewayKMS (list "" "local" "aws")) }}
+  {{- fail "gateway.encryption.kmsProvider must be either local or aws" }}
+{{- end }}
+{{- if and .Values.gateway.encryption.kmsKeyId (ne $gatewayKMS "aws") }}
+  {{- fail "gateway.encryption.kmsKeyId requires gateway.encryption.kmsProvider=aws" }}
+{{- end }}
+{{- if and (eq $gatewayKMS "aws") (not .Values.gateway.encryption.kmsKeyId) }}
+  {{- fail "gateway.encryption.kmsProvider=aws requires gateway.encryption.kmsKeyId" }}
+{{- end }}
+{{- if and .Values.iam.encryption.enabled (or (not .Values.iam.enabled) (ne .Values.iam.type "internal")) }}
+  {{- fail "iam.encryption applies to iam.type=internal only; LDAP, Vault, FreeIPA, and standalone IAM store their own data" }}
+{{- end }}
+{{- if not (has $iamKMS (list "" "local" "aws")) }}
+  {{- fail "iam.encryption.kmsProvider must be either local or aws" }}
+{{- end }}
+{{- if and .Values.iam.encryption.enabled (ne $iamKMS "aws") (not .Values.encryption.existingSecret) }}
+  {{- fail "iam.encryption.enabled requires encryption.existingSecret unless iam.encryption.kmsProvider=aws" }}
+{{- end }}
+{{- if and .Values.iam.encryption.kmsKeyId (ne $iamKMS "aws") }}
+  {{- fail "iam.encryption.kmsKeyId requires iam.encryption.kmsProvider=aws" }}
+{{- end }}
+{{- if and (eq $iamKMS "aws") (not .Values.iam.encryption.kmsKeyId) }}
+  {{- fail "iam.encryption.kmsProvider=aws requires iam.encryption.kmsKeyId; without it AWS KMS falls back to the S3-managed alias, which the gateway cannot use" }}
+{{- end }}
+{{- if and .Values.iam.encryption.activeKey (eq $iamKMS "aws") }}
+  {{- fail "iam.encryption.activeKey applies to the local provider only" }}
+{{- end }}
+{{- if and .Values.gateway.lifecycle.archiveTiers (not (or (eq .Values.gateway.backend.type "posix") (eq .Values.gateway.backend.type "scoutfs"))) }}
+  {{- fail "gateway.lifecycle.archiveTiers is only supported with the posix and scoutfs backends" }}
 {{- end }}
 {{- if not (or (eq $gatewayLogLevel "silent") (eq $gatewayLogLevel "debug") (eq $gatewayLogLevel "unsafe")) }}
   {{- fail "gateway.logLevel must be one of silent, debug, or unsafe" }}
@@ -103,6 +141,14 @@ spec:
       automountServiceAccountToken: false
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      {{- if include "versitygw.encryptionKeyRequired" . }}
+      initContainers:
+        {{- include "versitygw.encryptionKeyInitContainer" (dict
+            "root" .
+            "image" (printf "%s:%s" .Values.image.repository .Values.image.tag)
+            "pullPolicy" .Values.image.pullPolicy
+            "resources" .Values.resources) | nindent 8 }}
+      {{- end }}
       containers:
         - name: {{ .Chart.Name }}
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
@@ -211,11 +257,75 @@ spec:
               value: "true"
             {{- end }}
             {{- end }}
+            {{- if .Values.gateway.encryption.enabled }}
+            # Object server-side encryption
+            - name: VGW_ENCRYPTION_KEY_DIRECTORY
+              value: {{ include "versitygw.encryptionKeyDirectory" . | quote }}
+            {{- if .Values.gateway.encryption.activeKey }}
+            - name: VGW_ENCRYPTION_ACTIVE_KEY
+              value: {{ .Values.gateway.encryption.activeKey | quote }}
+            {{- end }}
+            {{- if .Values.gateway.encryption.kmsProvider }}
+            - name: VGW_ENCRYPTION_KMS_PROVIDER
+              value: {{ .Values.gateway.encryption.kmsProvider | quote }}
+            {{- end }}
+            {{- if .Values.gateway.encryption.kmsKeyId }}
+            - name: VGW_ENCRYPTION_KMS_KEY_ID
+              value: {{ .Values.gateway.encryption.kmsKeyId | quote }}
+            {{- end }}
+            {{- if .Values.gateway.encryption.kmsTimeout }}
+            - name: VGW_ENCRYPTION_KMS_TIMEOUT
+              value: {{ .Values.gateway.encryption.kmsTimeout | quote }}
+            {{- end }}
+            {{- end }}
+            {{- if .Values.gateway.lifecycle.enabled }}
+            # S3 Lifecycle
+            - name: VGW_LIFECYCLE_INTERVAL
+              value: {{ .Values.gateway.lifecycle.interval | quote }}
+            {{- if .Values.gateway.lifecycle.dryRun }}
+            - name: VGW_LIFECYCLE_DRY_RUN
+              value: "true"
+            {{- end }}
+            {{- if .Values.gateway.lifecycle.archiveTiers }}
+            {{- $tiers := list }}
+            {{- range .Values.gateway.lifecycle.archiveTiers }}
+            {{- $tiers = append $tiers (printf "%s=%s" .storageClass .path) }}
+            {{- end }}
+            - name: VGW_LIFECYCLE_ARCHIVE_TIERS
+              value: {{ join "," $tiers | quote }}
+            {{- end }}
+            {{- end }}
             {{- if .Values.iam.enabled }}
             # IAM settings
             {{- if eq .Values.iam.type "internal" }}
             - name: VGW_IAM_DIR
               value: "/mnt/iam"
+            {{- if .Values.iam.encryption.enabled }}
+            {{- if ne $iamKMS "aws" }}
+            - name: VGW_IAM_ENCRYPTION_KEY_DIRECTORY
+              value: {{ include "versitygw.encryptionKeyDirectory" . | quote }}
+            {{- end }}
+            {{- if .Values.iam.encryption.activeKey }}
+            - name: VGW_IAM_ENCRYPTION_ACTIVE_KEY
+              value: {{ .Values.iam.encryption.activeKey | quote }}
+            {{- end }}
+            {{- if .Values.iam.encryption.kmsProvider }}
+            - name: VGW_IAM_ENCRYPTION_KMS_PROVIDER
+              value: {{ .Values.iam.encryption.kmsProvider | quote }}
+            {{- end }}
+            {{- if .Values.iam.encryption.kmsKeyId }}
+            - name: VGW_IAM_ENCRYPTION_KMS_KEY_ID
+              value: {{ .Values.iam.encryption.kmsKeyId | quote }}
+            {{- end }}
+            {{- if .Values.iam.encryption.kmsTimeout }}
+            - name: VGW_IAM_ENCRYPTION_KMS_TIMEOUT
+              value: {{ .Values.iam.encryption.kmsTimeout | quote }}
+            {{- end }}
+            {{- if .Values.iam.encryption.required }}
+            - name: VGW_IAM_ENCRYPTION_REQUIRED
+              value: "true"
+            {{- end }}
+            {{- end }}
             {{- else if eq .Values.iam.type "standalone" }}
             - name: VGW_IAM_STANDALONE_ENDPOINT
               value: {{ include "versitygw.standaloneIAMEndpoint" . | quote }}
@@ -337,6 +447,19 @@ spec:
               mountPath: /iam-client-certs
               readOnly: true
             {{- end }}
+            {{- range .Values.gateway.lifecycle.archiveTiers }}
+            - name: data
+              mountPath: {{ .path }}
+              subPath: {{ .subPath | default (printf "archive/%s" (lower .storageClass)) }}
+              readOnly: false
+            {{- end }}
+            {{- if include "versitygw.encryptionKeyRequired" . }}
+            {{- include "versitygw.encryptionKeyMounts" . | nindent 12 }}
+            {{- end }}
+            {{- if .Values.securityContext.readOnlyRootFilesystem }}
+            - name: tmp
+              mountPath: /tmp
+            {{- end }}
             {{- if .Values.tls.enabled }}
             - name: certificates
               mountPath: /certs
@@ -366,6 +489,19 @@ spec:
           secret:
             secretName: {{ include "versitygw.iamClientCertSecretName" . }}
             defaultMode: 0440
+        {{- end }}
+        {{- if include "versitygw.encryptionKeyRequired" . }}
+        {{- include "versitygw.encryptionKeyVolumes" . | nindent 8 }}
+        {{- end }}
+        {{- if .Values.securityContext.readOnlyRootFilesystem }}
+        # An encrypted browser POST spools the request body to a temporary
+        # file before it can know the part's exact length, so a read-only
+        # root filesystem needs a writable /tmp or those uploads fail with
+        # HTTP 500.
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: {{ .Values.gateway.tmpSizeLimit }}
         {{- end }}
 
       {{- with .Values.nodeSelector }}
