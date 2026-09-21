@@ -87,8 +87,11 @@ type IAMServiceStandaloneConfig struct {
 	ClientCert    string
 	ClientCertKey string
 	ServerCA      string
-	// DefaultUserID/GroupID/ProjectID are assigned to every resolved
-	// (non-root) account. The standalone IAM service's user model
+	// DefaultUserID/GroupID/ProjectID are assigned to every account this
+	// client resolves, the locally-held root account included: bucket
+	// ownership is fixed to root here, so root must carry the same POSIX
+	// identity as everyone else or a backend chowning to it would target
+	// uid/gid 0. The standalone IAM service's user model
 	// (iamapi/types.User, mirroring real AWS IAM) has no POSIX uid/gid/
 	// project-id concept, so there is no per-user value to fetch instead —
 	// every standalone-backed account shares one POSIX identity for
@@ -96,6 +99,13 @@ type IAMServiceStandaloneConfig struct {
 	DefaultUserID    int
 	DefaultGroupID   int
 	DefaultProjectID int
+	// Region is the gateway's own configured region, reported to the IAM
+	// service as the region an S3 request was made in when it records the
+	// caller's last-used metadata. It is taken from configuration rather
+	// than from the request's credential scope on purpose: the scope is
+	// attacker-controlled until the signature is verified. Empty disables
+	// the reporting rather than storing a blank region.
+	Region string
 }
 
 // IAMServiceStandalone is the S3 gateway's client for a standalone IAM
@@ -112,6 +122,12 @@ type IAMServiceStandalone struct {
 	secret  string
 	rootAcc Account
 	cfg     IAMServiceStandaloneConfig
+	// accountID is the AWS account id the IAM service reported at startup,
+	// the one every ARN it mints belongs to. It is only used to name the
+	// gateway's own root account, which the service has no record of and so
+	// cannot name itself. Written once by probeProtocol before this client
+	// serves anything, and read-only afterwards.
+	accountID string
 }
 
 var (
@@ -119,6 +135,7 @@ var (
 	_ SigningKeyProvider = (*IAMServiceStandalone)(nil)
 	_ PolicyEvaluator    = (*IAMServiceStandalone)(nil)
 	_ FixedBucketOwner   = (*IAMServiceStandalone)(nil)
+	_ PrincipalResolver  = (*IAMServiceStandalone)(nil)
 )
 
 // NewIAMServiceStandalone constructs the standalone IAM service client.
@@ -191,6 +208,7 @@ func (s *IAMServiceStandalone) probeProtocol() error {
 		}
 
 		if err == nil {
+			s.accountID = resp.AccountID
 			serverVersion := resp.ServerVersion
 			if serverVersion == "" {
 				serverVersion = "unknown"
@@ -412,7 +430,7 @@ func (s *IAMServiceStandalone) DeriveSigningKey(access, sessionToken, date, regi
 		if sessionToken != "" {
 			return nil, Account{}, ErrInvalidSessionToken
 		}
-		return sigv4auth.DeriveKey(s.rootAcc.Secret, date, region, service), s.rootAcc, nil
+		return sigv4auth.DeriveKey(s.rootAcc.Secret, date, region, service), s.rootAccount(), nil
 	}
 
 	var resp private.DeriveSigningKeyResponse
@@ -427,11 +445,16 @@ func (s *IAMServiceStandalone) DeriveSigningKey(access, sessionToken, date, regi
 		return nil, Account{}, err
 	}
 
-	return resp.DerivedKey, s.accountFor(access, sessionToken), nil
+	acc := s.accountFor(access, sessionToken)
+	acc.Arn = resp.PrincipalArn
+	acc.RoleArn = resp.RoleArn
+
+	return resp.DerivedKey, acc, nil
 }
 
 // accountFor builds the Account metadata DeriveSigningKey/GetUserAccount
-// return for a resolved non-root identity
+// return for a resolved non-root identity. Arn/RoleArn are left to the
+// caller: only the endpoints that resolved the identity know them.
 func (s *IAMServiceStandalone) accountFor(access, sessionToken string) Account {
 	return Account{
 		Access:       access,
@@ -442,6 +465,25 @@ func (s *IAMServiceStandalone) accountFor(access, sessionToken string) Account {
 		SessionToken: sessionToken,
 		IsSession:    sigv4auth.IsTempAccessKeyID(access),
 	}
+}
+
+// ResolvePrincipals implements PrincipalResolver, validating a bucket
+// policy's principals in a single round trip regardless of how many it
+// names.
+func (s *IAMServiceStandalone) ResolvePrincipals(principals []string) ([]string, error) {
+	if len(principals) == 0 {
+		return nil, nil
+	}
+
+	var resp private.ResolvePrincipalsResponse
+	err := s.doPrivateRequest(private.ResolvePrincipalsPath, private.ResolvePrincipalsRequest{
+		Principals: principals,
+	}, &resp)
+	if err != nil {
+		return nil, fmt.Errorf("resolve policy principals: %w", err)
+	}
+
+	return resp.Invalid, nil
 }
 
 // EvaluatePolicy implements PolicyEvaluator, evaluating every action in
@@ -460,6 +502,9 @@ func (s *IAMServiceStandalone) EvaluatePolicy(access, sessionToken string, actio
 		Actions:      actionStrs,
 		Resources:    resources,
 		Condition:    condition,
+		// Reported for last-used metadata only; see EvaluatePolicyRequest.
+		Region:  s.cfg.Region,
+		Service: sigv4auth.ServiceS3,
 	}, &resp)
 	if err != nil {
 		return PolicyEvaluation{}, err
@@ -541,7 +586,7 @@ func decisionFromWireValue(v string) policyDecision {
 // one per key.
 func (s *IAMServiceStandalone) GetUserAccount(access string) (Account, error) {
 	if access == s.rootAcc.Access {
-		return s.rootAcc, nil
+		return s.rootAccount(), nil
 	}
 
 	accounts, err := s.resolveAccountDetails([]string{access})
@@ -581,7 +626,7 @@ func (s *IAMServiceStandalone) resolveAccountDetails(accesses []string) ([]resol
 	remoteIdx := make([]int, 0, len(accesses))
 	for i, access := range accesses {
 		if access == s.rootAcc.Access {
-			out[i] = resolvedAccount{Found: true, Account: s.rootAcc}
+			out[i] = resolvedAccount{Found: true, Account: s.rootAccount()}
 			continue
 		}
 		remote = append(remote, access)
@@ -609,13 +654,15 @@ func (s *IAMServiceStandalone) resolveAccountDetails(accesses []string) ([]resol
 		if !identity.Found {
 			continue
 		}
+		acc := s.accountFor(remote[i], "")
+		acc.Arn = identity.PrincipalArn
 		out[remoteIdx[i]] = resolvedAccount{
 			Found:     true,
 			IsSession: identity.Kind == private.KindSession,
 			// No session token is known here, and none is needed: this
 			// Account answers "who is this" for validation, never
 			// authenticates a request.
-			Account: s.accountFor(remote[i], ""),
+			Account: acc,
 		}
 	}
 	return out, nil
@@ -641,7 +688,21 @@ func (s *IAMServiceStandalone) ResolveAccounts(accessKeyIDs []string) ([]string,
 // BucketOwner implements FixedBucketOwner: every bucket is owned by the
 // gateway's root account, the only account this process knows locally.
 func (s *IAMServiceStandalone) BucketOwner() Account {
-	return s.rootAcc
+	return s.rootAccount()
+}
+
+// rootAccount returns the root account as an identity: a copy of the locally
+// held root credentials carrying the same POSIX identity every other
+// standalone-backed account gets.
+func (s *IAMServiceStandalone) rootAccount() Account {
+	acc := s.rootAcc
+	acc.UserID = s.cfg.DefaultUserID
+	acc.GroupID = s.cfg.DefaultGroupID
+	acc.ProjectID = s.cfg.DefaultProjectID
+	if s.accountID != "" {
+		acc.Arn = accountRootArn(s.accountID)
+	}
+	return acc
 }
 
 // CreateAccount is not supported

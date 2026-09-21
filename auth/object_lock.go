@@ -134,10 +134,12 @@ func ParseBucketLockConfigurationOutput(input []byte) (*types.ObjectLockConfigur
 		return nil, fmt.Errorf("parse object lock config: %w", err)
 	}
 
-	result := &types.ObjectLockConfiguration{
-		Rule: &types.ObjectLockRule{
+	result := &types.ObjectLockConfiguration{}
+
+	if config.DefaultRetention != nil {
+		result.Rule = &types.ObjectLockRule{
 			DefaultRetention: config.DefaultRetention,
-		},
+		}
 	}
 
 	if config.Enabled {
@@ -234,7 +236,7 @@ func IsObjectLockRetentionPutAllowed(ctx fiber.Ctx, be backend.Backend, iam IAMS
 	// or switching it to COMPLIANCE — with the bypass header. That needs
 	// s3:BypassGovernanceRetention, via the bucket policy and/or (when
 	// configured) the IAM identity policy.
-	if err := verifyBypassGovernancePermission(ctx.RequestCtx(), be, iam, acc, bucket, object, BypassRequested, false, requestConditionContext(ctx)); err != nil {
+	if err := verifyBypassGovernancePermission(ctx.RequestCtx(), be, iam, acc, bucket, object, BypassRequested, false, requestConditionContext(ctx, []Action{BypassGovernanceRetentionAction})); err != nil {
 		debuglogger.Logf("the user is missing 's3:BypassGovernanceRetention' permission: %v", err)
 		return err
 	}
@@ -291,7 +293,7 @@ func verifyBypassGovernancePermission(ctx context.Context, be backend.Backend, i
 	case err != nil:
 		return err
 	default:
-		resourceDecision, _, err = verifyBucketPolicy(policy, acc.Access, bucket, key, condCtx, be.NormalizeObjectKey, BypassGovernanceRetentionAction)
+		resourceDecision, _, err = verifyBucketPolicy(policy, acc, bucket, key, condCtx, be.NormalizeObjectKey, BypassGovernanceRetentionAction)
 		if err != nil {
 			return err
 		}
@@ -300,7 +302,7 @@ func verifyBypassGovernancePermission(ctx context.Context, be backend.Backend, i
 	resourceArn := objectPolicyArn(bucket, key, be.NormalizeObjectKey)
 
 	if resourceDecision == policyDecisionDeny {
-		return s3err.GetExplicitDenyAccessErr(acc.Access, string(BypassGovernanceRetentionAction), resourceArn, "a resource-based policy")
+		return s3err.GetExplicitDenyAccessErr(principalName(acc), string(BypassGovernanceRetentionAction), resourceArn, "a resource-based policy")
 	}
 
 	pe, hasPolicyEvaluator := iam.(PolicyEvaluator)
@@ -340,7 +342,7 @@ func verifyBypassGovernancePermission(ctx context.Context, be backend.Backend, i
 	if identityDecision == policyDecisionDeny || sessionDenies {
 		principal := identity.PrincipalArn
 		if principal == "" {
-			principal = acc.Access
+			principal = principalName(acc)
 		}
 		return s3err.GetExplicitDenyAccessErr(principal, string(BypassGovernanceRetentionAction), resourceArn, "an identity-based policy")
 	}
@@ -351,7 +353,7 @@ func verifyBypassGovernancePermission(ctx context.Context, be backend.Backend, i
 
 	principal := identity.PrincipalArn
 	if principal == "" {
-		principal = acc.Access
+		principal = principalName(acc)
 	}
 	return s3err.GetImplicitDenyAccessErr(principal, string(BypassGovernanceRetentionAction), resourceArn)
 }
@@ -393,7 +395,7 @@ func CheckObjectAccess(ctx fiber.Ctx, bucket string, acc Account, objects []type
 		return err
 	}
 
-	condCtx := requestConditionContext(ctx)
+	condCtx := requestConditionContext(ctx, []Action{BypassGovernanceRetentionAction})
 	for _, obj := range objects {
 		if err := state.checkObject(rctx, be, iam, acc, bucket, obj, bypass, isBucketPublic, condCtx); err != nil {
 			return err

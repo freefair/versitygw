@@ -40,6 +40,7 @@ var (
 	adminMaxConnections, adminMaxRequests         int
 	corsAllowOrigin                               string
 	admCertFile, admKeyFile                       string
+	adminPathPrefix                               string
 	certFile, keyFile                             string
 	kafkaURL, kafkaTopic, kafkaKey                string
 	natsURL, natsTopic                            string
@@ -129,9 +130,19 @@ func main() {
 	gwcli.RunIAM = runIAM
 
 	app := initApp()
+	posixCommand := gwcli.PosixCommand()
+	posixCommand.Before = func(ctx *cli.Context) error {
+		if ctx.Bool("disable-object-lock-file") || ctx.String("object-lock-mode") == "local" {
+			fmt.Println("Warning: shared object publish locking disabled; conditional write atomicity is limited to this gateway process")
+		}
+		if ctx.String("object-lock-mode") == "none" {
+			fmt.Println("Warning: conditional writes are disabled because object-lock-mode is none")
+		}
+		return nil
+	}
 
 	app.Commands = []*cli.Command{
-		gwcli.PosixCommand(),
+		posixCommand,
 		gwcli.ScoutfsCommand(),
 		gwcli.S3Command(),
 		gwcli.AzureCommand(),
@@ -409,6 +420,12 @@ func initFlags() []cli.Flag {
 			Destination: &admKeyFile,
 		},
 		&cli.StringFlag{
+			Name:        "admin-path-prefix",
+			Usage:       "mount the admin API under a path prefix (e.g. '/admin'), on --admin-port or, when that is unset, on the S3 port; must be '/' followed by a single segment of letters, digits, '-', '.', '_' or '~'",
+			EnvVars:     []string{"VGW_ADMIN_PATH_PREFIX"},
+			Destination: &adminPathPrefix,
+		},
+		&cli.StringFlag{
 			Name: "log-level",
 			Usage: `debug logger verbosity: "silent" (default, no debug output), ` +
 				`"debug" (full request/response logging with secrets and tokens masked), or ` +
@@ -460,13 +477,13 @@ func initFlags() []cli.Flag {
 		},
 		&cli.StringFlag{
 			Name:        "access-log",
-			Usage:       "enable server access logging to specified file",
+			Usage:       "enable server access logging to specified file, stdout, stderr, or - for stdout",
 			EnvVars:     []string{"LOGFILE", "VGW_ACCESS_LOG"},
 			Destination: &accessLog,
 		},
 		&cli.StringFlag{
 			Name:        "admin-access-log",
-			Usage:       "enable admin server access logging to specified file",
+			Usage:       "enable admin server access logging to specified file, stdout, stderr, or - for stdout",
 			EnvVars:     []string{"LOGFILE", "VGW_ADMIN_ACCESS_LOG"},
 			Destination: &adminLogFile,
 		},
@@ -970,6 +987,7 @@ func runGateway(ctx context.Context, be backend.Backend) error {
 		KeyFile:                     keyFile,
 		AdminCertFile:               admCertFile,
 		AdminKeyFile:                admKeyFile,
+		AdminPathPrefix:             adminPathPrefix,
 		CORSAllowOrigin:             corsAllowOrigin,
 		LogLevel:                    logLvl,
 		IAMDebug:                    iamDebug,

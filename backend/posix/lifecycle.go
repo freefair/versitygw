@@ -94,7 +94,7 @@ func (p *Posix) requireLifecycleBucket(bucket string) error {
 	if !p.isBucketValid(bucket) {
 		return s3err.GetBucketErr(s3err.ErrInvalidBucketName, bucket)
 	}
-	_, err := os.Stat(bucket)
+	_, err := os.Stat(p.BucketPath(bucket))
 	if errors.Is(err, fs.ErrNotExist) {
 		return s3err.GetBucketErr(s3err.ErrNoSuchBucket, bucket)
 	}

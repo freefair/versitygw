@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/urfave/cli/v2"
+	"github.com/versity/versitygw/backend/posix"
 	"github.com/versity/versitygw/backend/scoutfs"
 )
 
@@ -28,6 +29,7 @@ var (
 	glacier          bool
 	disableNoArchive bool
 	setProjectID     bool
+	scoutfsLockMode  string
 )
 
 // ScoutfsCommand returns the "scoutfs" subcommand, common to all versitygw
@@ -96,11 +98,27 @@ move interfaces as well as support for tiered filesystems.`,
 				DefaultText: "0755",
 				Value:       0755,
 			},
+			&cli.UintFlag{
+				Name:        "file-perms",
+				Usage:       "default file permissions for new objects",
+				EnvVars:     []string{"VGW_FILE_PERMS"},
+				Destination: &filePerms,
+				DefaultText: "0644",
+				Value:       0644,
+			},
 			&cli.BoolFlag{
 				Name:        "disable-noarchive",
 				Usage:       "disable setting noarchive for multipart part uploads",
 				EnvVars:     []string{"VGW_DISABLE_NOARCHIVE"},
 				Destination: &disableNoArchive,
+			},
+			&cli.StringFlag{
+				Name:        "object-lock-mode",
+				Usage:       "conditional object publishes: local (with ScoutFS atomic file locks) or none",
+				EnvVars:     []string{"VGW_OBJECT_LOCK_MODE"},
+				Value:       "local",
+				DefaultText: "local",
+				Destination: &scoutfsLockMode,
 			},
 			&cli.IntFlag{
 				Name:        "concurrency",
@@ -171,8 +189,16 @@ func runScoutfs(ctx *cli.Context) error {
 		return fmt.Errorf("invalid directory permissions: %d", dirPerms)
 	}
 
+	if filePerms > maxFilePerms {
+		return fmt.Errorf("invalid file permissions: %o, must be within 0000-0777", filePerms)
+	}
+
 	if actionsConcurrency <= 0 {
 		return fmt.Errorf("concurrency must be positive, got %d", actionsConcurrency)
+	}
+
+	if scoutfsLockMode != string(posix.ObjectLockModeLocal) && scoutfsLockMode != string(posix.ObjectLockModeNone) {
+		return fmt.Errorf("invalid scoutfs object lock mode %q (want local or none)", scoutfsLockMode)
 	}
 
 	var opts scoutfs.ScoutfsOpts
@@ -180,13 +206,13 @@ func runScoutfs(ctx *cli.Context) error {
 	opts.ChownUID = chownuid
 	opts.ChownGID = chowngid
 	opts.BucketLinks = bucketlinks
-	opts.NewDirPerm = fs.FileMode(dirPerms)
 	opts.DisableNoArchive = disableNoArchive
 	opts.VersioningDir = versioningDir
 	opts.ValidateBucketNames = DisableStrictBucketNames
 	opts.SetProjectID = setProjectID
 	opts.Concurrency = actionsConcurrency
 	opts.CopyObjectThreshold = CopyObjectThreshold
+	opts.ObjectLockMode = posix.ObjectLockMode(scoutfsLockMode)
 	opts.DefaultEtag = defaultEtag
 	opts.DataIntegrityEtag = dataIntegrityEtag
 	primaryProvider, managedProvider, err := loadEncryptionProviders(ctx.Context)
@@ -200,6 +226,8 @@ func runScoutfs(ctx *cli.Context) error {
 	if err != nil {
 		return err
 	}
+	opts.SetNewDirPerm(fs.FileMode(dirPerms))
+	opts.SetNewFilePerm(fs.FileMode(filePerms))
 
 	be, err := scoutfs.New(ctx.Args().Get(0), opts)
 	if err != nil {

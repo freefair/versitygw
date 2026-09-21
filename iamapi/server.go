@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -27,6 +28,7 @@ import (
 	"github.com/gofiber/fiber/v3/middleware/recover"
 	"github.com/versity/versitygw/debuglogger"
 	"github.com/versity/versitygw/iamapi/internal/iammiddleware"
+	"github.com/versity/versitygw/iamapi/internal/iamutil"
 	"github.com/versity/versitygw/iamapi/storage"
 	"github.com/versity/versitygw/internal/netutil"
 )
@@ -59,11 +61,96 @@ type IAMApiServer struct {
 	maxRequests    int
 	socketPerm     os.FileMode
 	onListen       func()
-	// oidcThumbprintAutoFetchDisabled disables CreateOpenIDConnectProvider's
-	// TLS auto-fetch fallback; see WithOIDCThumbprintAutoFetchDisabled.
-	oidcThumbprintAutoFetchDisabled bool
+	// oidc holds the OIDC provider settings threaded into the router,
+	// controller, and policy middleware; see OIDCConfig.
+	oidc OIDCConfig
 	// corsAllowOrigin is the single origin browsers may call this API from
 	corsAllowOrigin string
+}
+
+// OIDCConfig groups the settings that govern how this API treats OIDC
+// identity providers: whether CreateOpenIDConnectProvider may reach out for
+// a thumbprint at all, and how strictly a provider's endpoint is validated
+// and fetched from. The zero value is the default AWS-matching posture.
+type OIDCConfig struct {
+	// ThumbprintAutoFetchDisabled disables CreateOpenIDConnectProvider's
+	// TLS auto-fetch fallback when ThumbprintList is omitted; see
+	// WithOIDCThumbprintAutoFetchDisabled.
+	ThumbprintAutoFetchDisabled bool
+	// AllowPrivateEndpoints permits OIDC provider URLs that resolve to
+	// loopback/private/link-local addresses, and that carry an explicit
+	// port; see WithOIDCAllowPrivateEndpoints.
+	AllowPrivateEndpoints bool
+	// AllowInsecureTransport permits plaintext http OIDC provider URLs and
+	// drops TLS verification for https ones; see
+	// WithOIDCAllowInsecureTransport.
+	AllowInsecureTransport bool
+	// DiscoveryURLs holds "<provider url>=<discovery url>" pairs, each
+	// redirecting one provider's discovery-document fetch; see
+	// WithOIDCDiscoveryURLs.
+	DiscoveryURLs []string
+	// discovery is DiscoveryURLs parsed and keyed by stored provider Url,
+	// built by New.
+	discovery map[string]string
+}
+
+// endpointPolicy projects the endpoint relaxations into the form iamutil's
+// URL-validation and fetch helpers take.
+func (c OIDCConfig) endpointPolicy() iamutil.OIDCEndpointPolicy {
+	return iamutil.OIDCEndpointPolicy{
+		AllowPrivateEndpoints:  c.AllowPrivateEndpoints,
+		AllowInsecureTransport: c.AllowInsecureTransport,
+		DiscoveryURLs:          c.discovery,
+	}
+}
+
+// parseDiscoveryURLs turns DiscoveryURLs' pairs into the map the endpoint
+// policy takes, keyed by stored provider Url so a lookup by a provider's
+// stored form hits directly. The provider Url is held to the same rules
+// CreateOpenIDConnectProvider applies, so a pair naming a provider that could
+// never be registered fails here; the discovery URL must be an absolute
+// http or https URL, since it is fetched exactly as written.
+func (c *OIDCConfig) parseDiscoveryURLs() error {
+	if len(c.DiscoveryURLs) == 0 {
+		return nil
+	}
+	c.discovery = make(map[string]string, len(c.DiscoveryURLs))
+	for _, pair := range c.DiscoveryURLs {
+		providerURL, discoveryURL, ok := cutDiscoveryURLPair(pair)
+		providerURL, discoveryURL = strings.TrimSpace(providerURL), strings.TrimSpace(discoveryURL)
+		if !ok || providerURL == "" {
+			return fmt.Errorf("iamapi: oidc discovery url %q must be in <provider url>=<discovery url> form, with an http:// or https:// discovery url", pair)
+		}
+		stored, err := iamutil.ValidateOIDCProviderURL(providerURL, c.endpointPolicy())
+		if err != nil {
+			return fmt.Errorf("iamapi: oidc discovery url %q: invalid provider url %q: %w", pair, providerURL, err)
+		}
+		parsed, err := url.Parse(discoveryURL)
+		if err != nil || (parsed.Scheme != "https" && parsed.Scheme != "http") || parsed.Host == "" {
+			return fmt.Errorf("iamapi: oidc discovery url %q: invalid discovery url %q", pair, discoveryURL)
+		}
+		if parsed.Scheme == "http" && !c.AllowInsecureTransport {
+			return fmt.Errorf("iamapi: plaintext oidc discovery url %q requires insecure transport to be allowed", discoveryURL)
+		}
+		c.discovery[stored] = discoveryURL
+	}
+	return nil
+}
+
+// cutDiscoveryURLPair splits a "<provider url>=<discovery url>" pair at the
+// "=" immediately preceding the discovery URL's scheme rather than at the
+// first "=", since a provider Url's path may itself contain "=".
+func cutDiscoveryURLPair(pair string) (providerURL, discoveryURL string, ok bool) {
+	i := -1
+	for _, sep := range []string{"=https://", "=http://"} {
+		if j := strings.Index(pair, sep); j >= 0 && (i < 0 || j < i) {
+			i = j
+		}
+	}
+	if i < 0 {
+		return "", "", false
+	}
+	return pair[:i], pair[i+1:], true
 }
 
 func New(store storage.Storer, root RootCredentials, opts ...Option) (*IAMApiServer, error) {
@@ -83,6 +170,10 @@ func New(store storage.Storer, root RootCredentials, opts ...Option) (*IAMApiSer
 		opt(server)
 	}
 
+	if err := server.oidc.parseDiscoveryURLs(); err != nil {
+		return nil, err
+	}
+
 	app := fiber.New(fiber.Config{
 		AppName:           "versitygw-iam",
 		ServerHeader:      "VERSITYGW",
@@ -96,7 +187,7 @@ func New(store storage.Storer, root RootCredentials, opts ...Option) (*IAMApiSer
 	server.app = app
 	server.Router.app = app
 	server.Router.rootCreds = server.rootCreds
-	server.Router.oidcThumbprintAutoFetchDisabled = server.oidcThumbprintAutoFetchDisabled
+	server.Router.oidc = server.oidc
 
 	app.Use("*", recover.New(recover.Config{
 		EnableStackTrace:  true,
@@ -184,7 +275,43 @@ func WithOnListen(fn func()) Option {
 // the gateway making an outbound TLS connection to the caller-supplied URL
 // — an operational safety valve for restricted/air-gapped deployments.
 func WithOIDCThumbprintAutoFetchDisabled() Option {
-	return func(s *IAMApiServer) { s.oidcThumbprintAutoFetchDisabled = true }
+	return func(s *IAMApiServer) { s.oidc.ThumbprintAutoFetchDisabled = true }
+}
+
+// WithOIDCAllowPrivateEndpoints permits an OIDC provider Url that resolves
+// to a loopback/private/link-local address, and one carrying an explicit
+// port. Both are refused by default, which makes an IdP that only exists on
+// an internal network — a SPIFFE/SPIRE OIDC discovery provider on a cluster
+// Service, say — impossible to register or verify tokens against. Transport
+// is unaffected: still https, still fully verified.
+func WithOIDCAllowPrivateEndpoints() Option {
+	return func(s *IAMApiServer) { s.oidc.AllowPrivateEndpoints = true }
+}
+
+// WithOIDCAllowInsecureTransport permits plaintext http OIDC provider URLs
+// and drops TLS certificate verification (ThumbprintList pinning included)
+// for https ones, leaving the network path as the only thing authenticating
+// the IdP. Intended for an IdP reachable only over a path that is itself
+// trusted — a discovery provider bound to loopback as a sidecar in this
+// process's own pod.
+func WithOIDCAllowInsecureTransport() Option {
+	return func(s *IAMApiServer) { s.oidc.AllowInsecureTransport = true }
+}
+
+// WithOIDCDiscoveryURLs redirects the discovery-document fetch of individual
+// providers, taking "<provider url>=<discovery url>" pairs. The discovery URL
+// is fetched exactly as given, so it must include the
+// "/.well-known/openid-configuration" path when the IdP serves it there.
+//
+// Only the fetch moves: the provider Url is still what a token's iss claim
+// and the fetched document's own issuer field must match, and the JWKS is
+// still fetched from the jwks_uri that document publishes. That is what lets
+// an IdP hand out tokens naming a public issuer while this gateway reads its
+// keys over a cluster-internal path — the endpoints being private is the
+// point, so a configured discovery URL and the jwks_uri it publishes are
+// exempt from the private-address check without WithOIDCAllowPrivateEndpoints.
+func WithOIDCDiscoveryURLs(pairs []string) Option {
+	return func(s *IAMApiServer) { s.oidc.DiscoveryURLs = pairs }
 }
 
 func (s *IAMApiServer) ServeMultiPort(ports []string) error {

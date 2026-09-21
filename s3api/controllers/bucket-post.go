@@ -120,12 +120,16 @@ func (c S3ApiController) POSTObject(ctx fiber.Ctx) (*Response, error) {
 	parsed := utils.ContextKeyObjectPostResult.Get(ctx).(middlewares.PostObjectResult)
 	bucket := ctx.Params("bucket")
 	contentType := parsed.Fields["content-type"]
+	if contentType == "" {
+		contentType = defaultContentType
+	}
 	contentEncoding := parsed.Fields["content-encoding"]
 	contentDisposition := parsed.Fields["content-disposition"]
 	contentLanguage := parsed.Fields["content-language"]
 	cacheControl := parsed.Fields["cache-control"]
 	expires := parsed.Fields["expires"]
 	websiteRedirectLocation := parsed.Fields["x-amz-website-redirect-location"]
+	storageClass := parsed.Fields["x-amz-storage-class"]
 
 	key := parsed.Fields["key"]
 	// Bucket-policy encryption condition keys are evaluated through the normal
@@ -270,6 +274,7 @@ func (c S3ApiController) POSTObject(ctx fiber.Ctx) (*Response, error) {
 		ContentLength:           &objectContentLength,
 		Tagging:                 &tagging,
 		Metadata:                metadata,
+		StorageClass:            types.StorageClass(storageClass),
 		ChecksumCRC32:           utils.GetStringPtr(checksums[types.ChecksumAlgorithmCrc32]),
 		ChecksumCRC32C:          utils.GetStringPtr(checksums[types.ChecksumAlgorithmCrc32c]),
 		ChecksumSHA1:            utils.GetStringPtr(checksums[types.ChecksumAlgorithmSha1]),

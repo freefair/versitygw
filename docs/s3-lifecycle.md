@@ -80,10 +80,18 @@ operations.
 
 ## Multi-instance requirements
 
-Generic POSIX execution requires working process-scoped `fcntl` byte-range
+Generic POSIX bucket leases require working process-scoped `fcntl` byte-range
 locks on the shared filesystem. A contention self-test runs before the first
 lease is used; failure refuses execution instead of falling back to best effort.
 This contract is verified by the repository lab on NFSv4.2.
+
+Object mutations share the upstream object publish lock with PUT and multipart
+completion, including Lifecycle, copy, metadata changes, and encryption maintenance.
+POSIX selects this lock with `--object-lock-mode` (default `flock`).
+For multiple gateway processes, choose `flock` or `fcntl` only where the filesystem
+and mount options provide cross-node exclusion; `local` and `none` do not.
+Use the same mode on every gateway sharing a data root.
+Request bodies are staged before the publish lock is acquired.
 
 ScoutFS v1.33 does not provide the required cross-node `fcntl` coordination.
 Only the node whose matching ScoutFS sysfs state reports `is_leader=1` executes
@@ -100,6 +108,15 @@ boot-ambiguous locks are never stolen by timeout; they remain fail-closed for
 operator inspection. Release verifies ownership before atomically renaming and
 removing the lock. This mechanism is self-contained and has no Redis or other
 external coordination dependency.
+The ScoutFS command defaults to `--object-lock-mode=local` with these additional
+atomic file locks, preserving conditional writes across gateway processes.
+Selecting `none` explicitly rejects conditional writes while retaining the locks
+needed by Lifecycle mutations.
+
+The lock consolidation changes the POSIX object-lock namespace.
+Stop all gateways sharing a data root before upgrading them together; old and new
+processes do not coordinate object mutations through the same files.
+See [ADR 001](adr-001-upstream-sync.md) for the integration decisions.
 
 ## Operations
 

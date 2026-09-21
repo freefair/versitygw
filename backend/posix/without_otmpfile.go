@@ -40,18 +40,26 @@ type tmpfile struct {
 	bucket  string
 	objname string
 	// Retained for compatibility with shared tmpfile methods in otmpfile_common.
-	isOTmp     bool
-	procFDName string
-	useODirect bool
-	size       int64
-	newDirPerm fs.FileMode
-	uid        int
-	gid        int
-	doChown    bool
+	isOTmp      bool
+	procFDName  string
+	useODirect  bool
+	size        int64
+	newDirPerm  fs.FileMode
+	newFilePerm fs.FileMode
+	uid         int
+	gid         int
+	doChown     bool
 }
 
+// openTmpFile opens a temporary file in dir (a filesystem path) that link()
+// later publishes as obj within bucket. bucket is a bucket name or, for the
+// versioning code, the absolute path of a bucket's versioning directory.
 func (p *Posix) openTmpFile(dir, bucket, obj string, size int64, acct auth.Account, _ bool, _ bool, allowODirect odirectPolicy) (*tmpfile, error) {
 	uid, gid, doChown := p.getChownIDs(acct)
+
+	// The tmpfile keeps the bucket directory's path so that link() addresses
+	// it the same way as every other bucket path.
+	bucket = p.BucketPath(bucket)
 
 	if p.enableODirect && bool(allowODirect) {
 		warnODirectUnsupportedOnce("openTmpFile-nonlinux", os.ErrInvalid)
@@ -59,7 +67,7 @@ func (p *Posix) openTmpFile(dir, bucket, obj string, size int64, acct auth.Accou
 
 	// Create a temp file for upload while in progress (see link comments below).
 	var err error
-	err = backend.MkdirAll(dir, uid, gid, doChown, p.newDirPerm)
+	err = p.mkdirAll(dir, uid, gid, doChown)
 	if err != nil {
 		if errors.Is(err, syscall.EROFS) {
 			return nil, s3err.GetAPIError(s3err.ErrMethodNotAllowed)
@@ -80,29 +88,25 @@ func (p *Posix) openTmpFile(dir, bucket, obj string, size int64, acct auth.Accou
 		if err != nil {
 			f.Close()
 			os.Remove(f.Name())
-			return nil, fmt.Errorf("set temp file ownership: %w", err)
+			return nil, fmt.Errorf("set temp file ownership: %w", p.chownErr(filepath.Join(bucket, obj), uid, gid, err))
 		}
 	}
 
 	return &tmpfile{
-		f:          f,
-		bucket:     bucket,
-		objname:    obj,
-		isOTmp:     false,
-		procFDName: "",
-		useODirect: false,
-		size:       size,
-		newDirPerm: p.newDirPerm,
-		uid:        uid,
-		gid:        gid,
-		doChown:    doChown,
+		f:           f,
+		bucket:      bucket,
+		objname:     obj,
+		isOTmp:      false,
+		procFDName:  "",
+		useODirect:  false,
+		size:        size,
+		newDirPerm:  p.newDirPerm,
+		newFilePerm: p.newFilePerm,
+		uid:         uid,
+		gid:         gid,
+		doChown:     doChown,
 	}, nil
 }
-
-var (
-	// TODO: make this configurable
-	defaultFilePerm fs.FileMode = 0644
-)
 
 func (tmp *tmpfile) link() error {
 	tempname := tmp.f.Name()
@@ -110,7 +114,7 @@ func (tmp *tmpfile) link() error {
 	objPath := filepath.Join(tmp.bucket, tmp.objname)
 
 	// reset default file mode because CreateTemp uses 0600
-	tmp.f.Chmod(defaultFilePerm)
+	tmp.f.Chmod(tmp.newFilePerm)
 
 	err := tmp.f.Close()
 	if err != nil {
@@ -119,7 +123,7 @@ func (tmp *tmpfile) link() error {
 
 	backoffMs := initialBackoffMs
 	for {
-		err = backend.MoveFile(tempname, objPath, defaultFilePerm)
+		err = backend.MoveFile(tempname, objPath, tmp.newFilePerm)
 		if !os.IsNotExist(err) {
 			break
 		}

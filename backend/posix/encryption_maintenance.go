@@ -72,7 +72,7 @@ func (p *Posix) maintainEncryption(ctx context.Context, dryRun, includeMultipart
 }
 
 func (p *Posix) walkEncryptionObjects(ctx context.Context, includeMultipart bool, visit func(encryptionObject) error) error {
-	entries, err := os.ReadDir(".")
+	entries, err := os.ReadDir(p.rootPath())
 	if err != nil {
 		return fmt.Errorf("read backend root for encryption maintenance: %w", err)
 	}
@@ -156,7 +156,7 @@ func (p *Posix) walkEncryptionMultipartParts(ctx context.Context, bucket string,
 		for _, upload := range result.Uploads {
 			digest := sha256.Sum256([]byte(upload.Key))
 			uploadPath := filepath.Join(MetaTmpMultipartDir, fmt.Sprintf("%x", digest), upload.UploadID)
-			parts, err := os.ReadDir(filepath.Join(bucket, uploadPath))
+			parts, err := os.ReadDir(p.ObjectPath(bucket, uploadPath))
 			if errors.Is(err, fs.ErrNotExist) {
 				continue
 			}
@@ -439,7 +439,7 @@ func encryptionResultFromContainerInfo(info encryption.ContainerInfo) *encryptio
 }
 
 func (p *Posix) openMaintenanceObject(object encryptionObject) (string, *os.File, os.FileInfo, encryption.ContainerInfo, bool, error) {
-	path := filepath.Join(object.physicalBucket, object.physicalObject)
+	path := p.ObjectPath(object.physicalBucket, object.physicalObject)
 	manifest, err := p.loadArchiveManifest(object.physicalBucket, object.physicalObject)
 	if err != nil {
 		return "", nil, nil, encryption.ContainerInfo{}, false, err

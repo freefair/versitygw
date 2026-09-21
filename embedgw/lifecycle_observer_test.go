@@ -23,7 +23,9 @@ type lifecycleMetricPoint struct {
 type lifecycleMetricRecorder struct{ points []lifecycleMetricPoint }
 
 func (recorder *lifecycleMetricRecorder) Send(fiber.Ctx, error, string, int64, int) {}
-func (recorder *lifecycleMetricRecorder) Close()                                    {}
+func (recorder *lifecycleMetricRecorder) SendWithBucket(fiber.Ctx, error, string, int64, int, string) {
+}
+func (recorder *lifecycleMetricRecorder) Close() {}
 func (recorder *lifecycleMetricRecorder) SendBackground(_ context.Context, name string, value int64, tags ...metrics.Tag) {
 	recorder.points = append(recorder.points, lifecycleMetricPoint{name: name, value: value, tags: tags})
 }

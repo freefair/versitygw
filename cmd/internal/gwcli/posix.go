@@ -30,6 +30,11 @@ import (
 	"github.com/versity/versitygw/internal/encryption"
 )
 
+// maxFilePerms is the highest accepted value for the file-perms option. The
+// posix backend only applies permission bits to new objects, so anything
+// above this would be silently dropped.
+const maxFilePerms = 0777
+
 var (
 	chownuid, chowngid    bool
 	bucketlinks           bool
@@ -50,6 +55,9 @@ var (
 	encryptionKMSKeyID    string
 	encryptionKMSTimeout  time.Duration
 	lifecycleArchiveTiers cli.StringSlice
+	filePerms             uint
+	forceNoObjLockFile    bool
+	objectLockMode        string
 )
 
 // PosixCommand returns the "posix" subcommand, common to all versitygw
@@ -102,6 +110,14 @@ will be translated into the file /mnt/fs/gwroot/mybucket/a/b/c/myobject`,
 				DefaultText: "0755",
 				Value:       0755,
 			},
+			&cli.UintFlag{
+				Name:        "file-perms",
+				Usage:       "default file permissions for new objects",
+				EnvVars:     []string{"VGW_FILE_PERMS"},
+				Destination: &filePerms,
+				DefaultText: "0644",
+				Value:       0644,
+			},
 			&cli.StringFlag{
 				Name:        "sidecar",
 				Usage:       "use provided sidecar directory to store metadata",
@@ -139,6 +155,19 @@ will be translated into the file /mnt/fs/gwroot/mybucket/a/b/c/myobject`,
 				Usage:       "explicitly copy multipart upload parts instead of using copy_file_range (which may hang with some NFS servers)",
 				EnvVars:     []string{"VGW_DISABLE_COPY_FILE_RANGE"},
 				Destination: &forceNoCopyFileRange,
+			},
+			&cli.BoolFlag{
+				Name:        "disable-object-lock-file",
+				Usage:       "deprecated alias for --object-lock-mode=local",
+				EnvVars:     []string{"VGW_DISABLE_OBJECT_LOCK_FILE"},
+				Destination: &forceNoObjLockFile,
+			},
+			&cli.StringFlag{
+				Name:        "object-lock-mode",
+				Usage:       "lock mode for conditional object publishes: flock, fcntl, local, or none",
+				EnvVars:     []string{"VGW_OBJECT_LOCK_MODE"},
+				DefaultText: "flock",
+				Destination: &objectLockMode,
 			},
 			&cli.BoolFlag{
 				Name:        "enable-odirect",
@@ -210,6 +239,10 @@ func runPosix(ctx *cli.Context) error {
 		return fmt.Errorf("invalid directory permissions: %d", dirPerms)
 	}
 
+	if filePerms > maxFilePerms {
+		return fmt.Errorf("invalid file permissions: %o, must be within 0000-0777", filePerms)
+	}
+
 	if nometa && sidecar != "" {
 		return fmt.Errorf("cannot use both nometa and sidecar metadata")
 	}
@@ -223,9 +256,10 @@ func runPosix(ctx *cli.Context) error {
 		ChownGID:             chowngid,
 		BucketLinks:          bucketlinks,
 		VersioningDir:        versioningDir,
-		NewDirPerm:           fs.FileMode(dirPerms),
 		ForceNoTmpFile:       forceNoTmpFile,
 		ForceNoCopyFileRange: forceNoCopyFileRange,
+		ForceNoObjLockFile:   forceNoObjLockFile,
+		ObjectLockMode:       posix.ObjectLockMode(objectLockMode),
 		EnableODirect:        enableODirect,
 		ValidateBucketNames:  DisableStrictBucketNames,
 		Concurrency:          actionsConcurrency,
@@ -245,6 +279,8 @@ func runPosix(ctx *cli.Context) error {
 	if err != nil {
 		return err
 	}
+	opts.SetNewDirPerm(fs.FileMode(dirPerms))
+	opts.SetNewFilePerm(fs.FileMode(filePerms))
 
 	var ms meta.MetadataStorer
 	switch {

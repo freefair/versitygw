@@ -779,4 +779,325 @@ func TestVerifyObjectsAccess_VersionedDeleteNeedsSeparatePermission(t *testing.T
 	}
 }
 
+// bucketPolicyNoLockBackend serves a fixed bucket policy and answers "no
+// lock configuration", so VerifyObjectsAccess' lock check is a no-op and
+// only the policy half of the per-object result is under test.
+type bucketPolicyNoLockBackend struct {
+	backend.BackendUnsupported
+	policy []byte
+}
+
+func (b bucketPolicyNoLockBackend) GetBucketPolicy(_ context.Context, _ string) ([]byte, error) {
+	return b.policy, nil
+}
+
+func (b bucketPolicyNoLockBackend) GetObjectLockConfiguration(_ context.Context, _ string) ([]byte, error) {
+	return nil, s3err.GetAPIError(s3err.ErrObjectLockConfigurationNotFound)
+}
+
+// denyProtectedPrefixBackend is a bucket policy denying s3:DeleteObject on
+// one prefix and saying nothing about anything else, so a batch can mix
+// explicitly denied keys with keys the bucket policy leaves undecided.
+func denyProtectedPrefixBackend() bucketPolicyNoLockBackend {
+	return bucketPolicyNoLockBackend{policy: []byte(`{
+		"Statement": [{
+			"Effect": "Deny",
+			"Principal": "testuser",
+			"Action": "s3:DeleteObject",
+			"Resource": "arn:aws:s3:::bucket/protected/*"
+		}]
+	}`)}
+}
+
+func deleteObjectIdentifiers(keys ...string) []types.ObjectIdentifier {
+	objects := make([]types.ObjectIdentifier, len(keys))
+	for i, key := range keys {
+		objects[i] = types.ObjectIdentifier{Key: strPtr(key)}
+	}
+	return objects
+}
+
+// TestVerifyObjectsAccess_ResourceDenyDoesNotAuthorizeLaterKeys is the
+// authorization-bypass regression: a bucket-policy Deny used to end the
+// whole batch's evaluation at the first denied key, leaving every later key
+// with a nil result — which VerifyObjectsAccess' caller reads as
+// "authorized" and sends straight to the backend. Every key must be settled
+// on its own instead: the denied one explicitly, the rest by the identity
+// policy, which here allows neither.
+func TestVerifyObjectsAccess_ResourceDenyDoesNotAuthorizeLaterKeys(t *testing.T) {
+	pe := newMockPolicyEvaluator(policyDecisionNoMatch)
+	pe.principalArn = "arn:aws:iam::000000000000:user/testuser"
+
+	errs, err := VerifyObjectsAccess(testFiberCtx(t), denyProtectedPrefixBackend(), AccessOptions{
+		Acc:           Account{Access: "testuser", Role: RoleUser},
+		Bucket:        "bucket",
+		AclPermission: PermissionWrite,
+		Iam:           pe,
+	}, deleteObjectIdentifiers("protected/x", "secret/y"), BypassNone)
+
+	assert.NoError(t, err)
+	if assert.Len(t, errs, 2) {
+		denied := requireAccessDeniedAPIError(t, errs[0])
+		assert.Contains(t, denied.Description, "with an explicit deny in a resource-based policy")
+
+		later := requireAccessDeniedAPIError(t, errs[1])
+		assert.Contains(t, later.Description, "because no identity-based policy allows the s3:DeleteObject action")
+	}
+	assert.Len(t, pe.calls, 1, "a key the bucket policy left undecided still needs the identity policy consulted for it")
+}
+
+// TestVerifyObjectsAccess_ResourceDenyKeptOverIdentityAllow confirms an
+// explicit deny still wins per key once every key is evaluated: the denied
+// key keeps its resource-based denial even though the identity policy
+// allows it, while the key the bucket policy said nothing about is
+// authorized by that same identity Allow.
+func TestVerifyObjectsAccess_ResourceDenyKeptOverIdentityAllow(t *testing.T) {
+	pe := newMockPolicyEvaluator(policyDecisionAllow)
+
+	errs, err := VerifyObjectsAccess(testFiberCtx(t), denyProtectedPrefixBackend(), AccessOptions{
+		Acc:           Account{Access: "testuser", Role: RoleUser},
+		Bucket:        "bucket",
+		AclPermission: PermissionWrite,
+		Iam:           pe,
+	}, deleteObjectIdentifiers("protected/x", "allowed/y"), BypassNone)
+
+	assert.NoError(t, err)
+	if assert.Len(t, errs, 2) {
+		denied := requireAccessDeniedAPIError(t, errs[0])
+		assert.Contains(t, denied.Description, "with an explicit deny in a resource-based policy")
+		assert.NoError(t, errs[1], "the identity policy's Allow stands for the key the bucket policy didn't deny")
+	}
+}
+
+// TestVerifyObjectsAccess_AllKeysResourceDeniedSkipsIdentityPolicy covers
+// the round trip the short-circuit was there to save: it is still skipped,
+// but only when the bucket policy denied every key in the batch, since then
+// no identity-policy answer could change any result.
+func TestVerifyObjectsAccess_AllKeysResourceDeniedSkipsIdentityPolicy(t *testing.T) {
+	pe := newMockPolicyEvaluator(policyDecisionAllow)
+
+	errs, err := VerifyObjectsAccess(testFiberCtx(t), denyProtectedPrefixBackend(), AccessOptions{
+		Acc:           Account{Access: "testuser", Role: RoleUser},
+		Bucket:        "bucket",
+		AclPermission: PermissionWrite,
+		Iam:           pe,
+	}, deleteObjectIdentifiers("protected/x", "protected/y"), BypassNone)
+
+	assert.NoError(t, err)
+	if assert.Len(t, errs, 2) {
+		for i, e := range errs {
+			denied := requireAccessDeniedAPIError(t, e)
+			assert.Containsf(t, denied.Description, "with an explicit deny in a resource-based policy", "key %d", i)
+		}
+	}
+	assert.Empty(t, pe.calls, "with every key already explicitly denied there is nothing left for the identity policy to decide")
+}
+
+// TestVerifyObjectsAccess_ResourceDenyNoPolicyEvaluator covers the same
+// bypass for the IAM backends with no identity-policy layer at all
+// (internal, LDAP, Vault, IPA): the denied key keeps its specific message
+// and every other key falls to the generic AccessDenied those backends have
+// always returned — none of them silently authorized.
+func TestVerifyObjectsAccess_ResourceDenyNoPolicyEvaluator(t *testing.T) {
+	errs, err := VerifyObjectsAccess(testFiberCtx(t), denyProtectedPrefixBackend(), AccessOptions{
+		Acc:           Account{Access: "testuser", Role: RoleUser},
+		Bucket:        "bucket",
+		AclPermission: PermissionWrite,
+		Iam:           NewIAMServiceSingle(Account{}),
+	}, deleteObjectIdentifiers("protected/x", "secret/y"), BypassNone)
+
+	assert.NoError(t, err)
+	if assert.Len(t, errs, 2) {
+		denied := requireAccessDeniedAPIError(t, errs[0])
+		assert.Contains(t, denied.Description, "with an explicit deny in a resource-based policy")
+
+		later := requireAccessDeniedAPIError(t, errs[1])
+		assert.Equal(t, s3err.GetAPIError(s3err.ErrAccessDenied).Description, later.Description,
+			"backends with no identity-policy layer keep their generic message")
+	}
+}
+
 func strPtr(s string) *string { return &s }
+
+// arnPolicyBackend serves one bucket policy, for the ARN-principal tests
+// below. It is publicBucketPolicyBackend without the ACL half, which none of
+// them reach.
+type arnPolicyBackend struct {
+	backend.BackendUnsupported
+	policy string
+}
+
+func (b arnPolicyBackend) GetBucketPolicy(_ context.Context, _ string) ([]byte, error) {
+	return []byte(b.policy), nil
+}
+
+// arnPolicy builds a one-statement bucket policy granting or denying
+// s3:GetObject on the test bucket to principal.
+func arnPolicy(effect, principal string) string {
+	return `{"Version":"2012-10-17","Statement":[{"Effect":"` + effect + `","Principal":{"AWS":` +
+		principal + `},"Action":"s3:GetObject","Resource":"arn:aws:s3:::bucket/*"}]}`
+}
+
+const (
+	acPolicyUserArn    = `"arn:aws:iam::000000000000:user/alice"`
+	acPolicyRoleArn    = `"arn:aws:iam::000000000000:role/reader"`
+	acPolicySessionArn = `"arn:aws:sts::000000000000:assumed-role/reader/sess1"`
+	acPolicyRootArn    = `"arn:aws:iam::000000000000:root"`
+)
+
+func acUser() Account {
+	return Account{Access: "AKIAALICE", Role: RoleUser, Arn: "arn:aws:iam::000000000000:user/alice"}
+}
+
+func acSession() Account {
+	return Account{
+		Access:    "ASIASESSION",
+		Role:      RoleUser,
+		IsSession: true,
+		Arn:       "arn:aws:sts::000000000000:assumed-role/reader/sess1",
+		RoleArn:   "arn:aws:iam::000000000000:role/reader",
+	}
+}
+
+// TestVerifyAccess_ArnPrincipalMatching walks every combination of principal
+// form and caller that a bucket policy can express under an IAM backend
+// whose identities have ARNs, with the identity policy silent throughout so
+// that what each case measures is the Principal element alone.
+func TestVerifyAccess_ArnPrincipalMatching(t *testing.T) {
+	tests := []struct {
+		name       string
+		effect     string
+		principal  string
+		acc        Account
+		wantAllow  bool
+		wantDenyBy string
+	}{
+		{
+			name: "user named by its own arn", effect: "Allow", principal: acPolicyUserArn,
+			acc: acUser(), wantAllow: true,
+		},
+		{
+			name: "user not named", effect: "Allow", principal: acPolicyRoleArn,
+			acc: acUser(), wantDenyBy: "because no identity-based policy allows",
+		},
+		{
+			name: "access key id is no longer a principal", effect: "Allow", principal: `"AKIAALICE"`,
+			acc: acUser(), wantDenyBy: "because no identity-based policy allows",
+		},
+		{
+			name: "session named by its role arn", effect: "Allow", principal: acPolicyRoleArn,
+			acc: acSession(), wantAllow: true,
+		},
+		{
+			name: "session named by its own arn", effect: "Allow", principal: acPolicySessionArn,
+			acc: acSession(), wantAllow: true,
+		},
+		{
+			name: "another session of the same role", effect: "Allow",
+			principal: `"arn:aws:sts::000000000000:assumed-role/reader/sess2"`,
+			acc:       acSession(), wantDenyBy: "because no identity-based policy allows",
+		},
+		{
+			name: "a user is not covered by a role arn", effect: "Allow", principal: acPolicyRoleArn,
+			acc: acUser(), wantDenyBy: "because no identity-based policy allows",
+		},
+		{
+			// The account principal delegates to the account's own IAM
+			// rather than granting, and the identity policy is silent here.
+			name: "account root arn allows nothing on its own", effect: "Allow", principal: acPolicyRootArn,
+			acc: acUser(), wantDenyBy: "because no identity-based policy allows",
+		},
+		{
+			name: "bare account id allows nothing on its own", effect: "Allow", principal: `"000000000000"`,
+			acc: acUser(), wantDenyBy: "because no identity-based policy allows",
+		},
+		{
+			name: "wildcard allows everyone", effect: "Allow", principal: `"*"`,
+			acc: acUser(), wantAllow: true,
+		},
+		{
+			name: "deny naming the user", effect: "Deny", principal: acPolicyUserArn,
+			acc: acUser(), wantDenyBy: "with an explicit deny in a resource-based policy",
+		},
+		{
+			// Deny is not a delegation: naming the account denies every
+			// principal in it outright.
+			name: "deny naming the account", effect: "Deny", principal: acPolicyRootArn,
+			acc: acUser(), wantDenyBy: "with an explicit deny in a resource-based policy",
+		},
+		{
+			name: "deny naming the account hits a session too", effect: "Deny", principal: acPolicyRootArn,
+			acc: acSession(), wantDenyBy: "with an explicit deny in a resource-based policy",
+		},
+		{
+			name: "deny naming the role hits its session", effect: "Deny", principal: acPolicyRoleArn,
+			acc: acSession(), wantDenyBy: "with an explicit deny in a resource-based policy",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			be := arnPolicyBackend{policy: arnPolicy(tt.effect, tt.principal)}
+			pe := newMockPolicyEvaluator(policyDecisionNoMatch)
+			pe.principalArn = tt.acc.Arn
+
+			err := VerifyAccess(testFiberCtx(t), be, AccessOptions{
+				Acc:     tt.acc,
+				Bucket:  "bucket",
+				Object:  "key.txt",
+				Actions: []Action{GetObjectAction},
+				Iam:     pe,
+			})
+
+			if tt.wantAllow {
+				assert.NoError(t, err)
+				return
+			}
+			apiErr := requireAccessDeniedAPIError(t, err)
+			assert.Contains(t, apiErr.Description, tt.wantDenyBy)
+			assert.Contains(t, apiErr.Description, tt.acc.Arn,
+				"a denial names the caller by its ARN once the IAM backend gives it one")
+		})
+	}
+}
+
+// TestVerifyAccess_AccountPrincipalDelegatesToIdentityPolicy is the other
+// half of the account-principal rule: what it delegates to is the identity
+// policy, so the same policy that granted nothing above grants once the
+// identity policy allows.
+func TestVerifyAccess_AccountPrincipalDelegatesToIdentityPolicy(t *testing.T) {
+	be := arnPolicyBackend{policy: arnPolicy("Allow", acPolicyRootArn)}
+	pe := newMockPolicyEvaluator(policyDecisionAllow)
+
+	err := VerifyAccess(testFiberCtx(t), be, AccessOptions{
+		Acc:     acUser(),
+		Bucket:  "bucket",
+		Object:  "key.txt",
+		Actions: []Action{GetObjectAction},
+		Iam:     pe,
+	})
+
+	assert.NoError(t, err)
+}
+
+// TestVerifyAccess_AccessKeyPrincipalsStillWorkWithoutArns pins the
+// backward-compatible half: an account with no ARN — every IAM backend but
+// the standalone service — is still matched by its access key id, and an ARN
+// principal means nothing to it.
+func TestVerifyAccess_AccessKeyPrincipalsStillWorkWithoutArns(t *testing.T) {
+	acc := Account{Access: "testuser", Role: RoleUser}
+
+	allowed := arnPolicyBackend{policy: arnPolicy("Allow", `"testuser"`)}
+	err := VerifyAccess(testFiberCtx(t), allowed, AccessOptions{
+		Acc: acc, Bucket: "bucket", Object: "key.txt",
+		Actions: []Action{GetObjectAction}, Iam: NewIAMServiceSingle(Account{}),
+	})
+	assert.NoError(t, err)
+
+	denied := arnPolicyBackend{policy: arnPolicy("Allow", acPolicyUserArn)}
+	err = VerifyAccess(testFiberCtx(t), denied, AccessOptions{
+		Acc: acc, Bucket: "bucket", Object: "key.txt",
+		Actions: []Action{GetObjectAction}, Iam: NewIAMServiceSingle(Account{}),
+	})
+	assert.Equal(t, s3err.GetAPIError(s3err.ErrAccessDenied), err)
+}

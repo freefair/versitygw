@@ -52,7 +52,7 @@ const iamActionPrefix = "iam:"
 // requestConditionContext supplies the request's aws:SourceIp/aws:username/
 // aws:PrincipalArn/aws:CurrentTime/aws:EpochTime values for a statement's
 // Condition block.
-func VerifyIAMPolicy(store iamutil.IdentityStore) fiber.Handler {
+func VerifyIAMPolicy(store iamutil.IdentityStore, oidcPolicy iamutil.OIDCEndpointPolicy) fiber.Handler {
 	return func(ctx fiber.Ctx) error {
 		identity, _ := httpctx.ContextKeyCallerIdentity.Get(ctx).(types.Identity)
 		if identity.IsRoot {
@@ -62,7 +62,7 @@ func VerifyIAMPolicy(store iamutil.IdentityStore) fiber.Handler {
 		action, _ := iamutil.RequestParam(ctx, "Action")
 		fullAction := iamActionPrefix + action
 
-		resourceArn, resourceTags := resourceForAction(ctx, store, action)
+		resourceArn, resourceTags := resourceForAction(ctx, store, action, oidcPolicy)
 		reqCtx := policy.RequestContext{
 			Action:    fullAction,
 			Resource:  resourceArn,
@@ -166,15 +166,14 @@ func AuthorizeSplit(identity types.Identity, reqCtx policy.RequestContext) (iden
 // request still reaches the controller afterward, which reports the
 // specific NoSuchEntity/MissingValue error if authorization happens to pass
 // on a wildcard grant, or AccessDenied first if it doesn't.
-func resourceForAction(ctx fiber.Ctx, store iamutil.IdentityStore, action string) (string, []types.Tag) {
+func resourceForAction(ctx fiber.Ctx, store iamutil.IdentityStore, action string, oidcPolicy iamutil.OIDCEndpointPolicy) (string, []types.Tag) {
 	switch action {
 	case "CreateUser":
 		return newUserResource(ctx), nil
-	case "GetUser":
-		return getUserResource(ctx, store)
-	case "DeleteUser", "UpdateUser", "CreateAccessKey", "UpdateAccessKey", "DeleteAccessKey",
-		"ListAccessKeys", "PutUserPolicy", "GetUserPolicy", "DeleteUserPolicy", "ListUserPolicies",
-		"TagUser", "UntagUser", "ListUserTags":
+	case "GetUser", "CreateAccessKey", "UpdateAccessKey", "DeleteAccessKey", "ListAccessKeys":
+		return callerOrNamedUserResource(ctx, store)
+	case "DeleteUser", "UpdateUser", "PutUserPolicy", "GetUserPolicy", "DeleteUserPolicy",
+		"ListUserPolicies", "TagUser", "UntagUser", "ListUserTags":
 		return existingUserResource(ctx, store)
 	case "GetAccessKeyLastUsed":
 		return accessKeyOwnerResource(ctx, store)
@@ -184,7 +183,7 @@ func resourceForAction(ctx fiber.Ctx, store iamutil.IdentityStore, action string
 		"TagRole", "UntagRole", "ListRoleTags":
 		return existingRoleResource(ctx, store)
 	case "CreateOpenIDConnectProvider":
-		return newOIDCProviderResource(ctx), nil
+		return newOIDCProviderResource(ctx, oidcPolicy), nil
 	case "GetOpenIDConnectProvider", "DeleteOpenIDConnectProvider", "AddClientIDToOpenIDConnectProvider",
 		"RemoveClientIDFromOpenIDConnectProvider", "UpdateOpenIDConnectProviderThumbprint",
 		"TagOpenIDConnectProvider", "UntagOpenIDConnectProvider", "ListOpenIDConnectProviderTags":
@@ -231,13 +230,14 @@ func existingUserResource(ctx fiber.Ctx, store iamutil.IdentityStore) (string, [
 	return user.Arn, user.Tags
 }
 
-// getUserResource resolves GetUser's target: the named user's stored Arn and
-// Tags, or — when UserName is omitted, matching the controller's (and real
-// IAM's) "look up the caller's own identity" behavior — the calling user's
-// own Arn and Tags. A session (assumed role) has no self IAM user to
-// resolve, so it falls back to ("", nil), the same lookup-failure fallback
-// used elsewhere.
-func getUserResource(ctx fiber.Ctx, store iamutil.IdentityStore) (string, []types.Tag) {
+// callerOrNamedUserResource resolves the target of the actions that accept
+// an omitted UserName — GetUser and the four access-key APIs: the named
+// user's stored Arn and Tags, or, when UserName is left out, the calling
+// user's own Arn and Tags, matching the controllers' (and real IAM's)
+// "operate on the caller's own identity" behavior. A caller with no IAM
+// user of its own (a session, or root) has nothing to resolve, so it falls
+// back to ("", nil), the same lookup-failure fallback used elsewhere.
+func callerOrNamedUserResource(ctx fiber.Ctx, store iamutil.IdentityStore) (string, []types.Tag) {
 	userName, ok := iamutil.RequestParam(ctx, "UserName")
 	if !ok || userName == "" {
 		identity, _ := httpctx.ContextKeyCallerIdentity.Get(ctx).(types.Identity)
@@ -326,12 +326,17 @@ func existingRoleResource(ctx fiber.Ctx, store iamutil.IdentityStore) (string, [
 	return role.Arn, role.Tags
 }
 
-func newOIDCProviderResource(ctx fiber.Ctx) string {
+// newOIDCProviderResource builds the ARN of the provider a
+// CreateOpenIDConnectProvider request would create, canonicalizing the Url
+// exactly as the controller will. oidcPolicy must therefore be the same one
+// the controller holds: a Url the controller would accept but this rejects
+// resolves to "", which only a wildcard Resource statement matches.
+func newOIDCProviderResource(ctx fiber.Ctx, oidcPolicy iamutil.OIDCEndpointPolicy) string {
 	rawURL, ok := iamutil.RequestParam(ctx, "Url")
 	if !ok || rawURL == "" {
 		return "*"
 	}
-	url, err := iamutil.ValidateOIDCProviderURL(rawURL)
+	url, err := iamutil.ValidateOIDCProviderURL(rawURL, oidcPolicy)
 	if err != nil {
 		return ""
 	}
@@ -406,17 +411,23 @@ func requestConditionContext(ctx fiber.Ctx, identity types.Identity, action stri
 // though it authenticates as root.
 func IdentityConditionContext(identity types.Identity) map[string][]string {
 	condCtx := map[string][]string{}
-	if arn := CallerArn(identity); arn != "" {
+	if arn := PrincipalConditionArn(identity); arn != "" {
 		condCtx["aws:PrincipalArn"] = []string{arn}
-		condCtx["aws:PrincipalAccount"] = []string{iamutil.DefaultAccountID}
 	}
+	// aws:PrincipalAccount describes the caller's account rather than the
+	// caller, so it is set for any non-root identity — deliberately not
+	// keyed off aws:PrincipalArn above, which answers a different question
+	// and could in principle come back empty for an identity that still has
+	// an account.
 	switch {
 	case identity.User != nil:
+		condCtx["aws:PrincipalAccount"] = []string{iamutil.DefaultAccountID}
 		condCtx["aws:PrincipalType"] = []string{"User"}
 		condCtx["aws:username"] = []string{identity.User.UserName}
 		condCtx["aws:userid"] = []string{identity.User.UserID}
 		addPrincipalTagContext(condCtx, identity.User.Tags)
 	case identity.Session != nil:
+		condCtx["aws:PrincipalAccount"] = []string{iamutil.DefaultAccountID}
 		condCtx["aws:PrincipalType"] = []string{"AssumedRole"}
 		condCtx["aws:userid"] = []string{identity.Session.RoleID + ":" + identity.Session.RoleSessionName}
 		if identity.Role != nil {
@@ -491,6 +502,22 @@ func addTagKeysContext(condCtx map[string][]string, ctx fiber.Ctx) {
 func CallerArn(identity types.Identity) string {
 	if identity.Session != nil {
 		return iamutil.BuildAssumedRoleArn(iamutil.DefaultAccountID, identity.Session.RoleName, identity.Session.RoleSessionName)
+	}
+	if identity.User != nil {
+		return identity.User.Arn
+	}
+	return ""
+}
+
+// PrincipalConditionArn identifies identity the way the aws:PrincipalArn
+// condition key does, which is not the way an error message does: for a
+// session it is the assumed *role's* ARN, not the session's own. A
+// Condition on aws:PrincipalArn therefore applies to every session of a
+// role and can never single one out — aws:userid, which carries
+// <role id>:<session name>, is the key that can.
+func PrincipalConditionArn(identity types.Identity) string {
+	if identity.Session != nil {
+		return identity.Session.RoleArn
 	}
 	if identity.User != nil {
 		return identity.User.Arn

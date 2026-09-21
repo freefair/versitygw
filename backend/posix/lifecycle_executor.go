@@ -30,7 +30,7 @@ func (p *Posix) ListLifecycleBuckets(ctx context.Context) ([]string, error) {
 	}
 	defer release()
 
-	entries, err := os.ReadDir(".")
+	entries, err := os.ReadDir(p.rootPath())
 	if err != nil {
 		return nil, fmt.Errorf("read backend root: %w", err)
 	}
@@ -372,7 +372,7 @@ func (p *Posix) findLifecycleUpload(ctx context.Context, bucket, key, uploadID, 
 		return lifecycle.Candidate{}, lifecycle.ErrConflict
 	}
 	container := fmt.Sprintf("%x", sha256.Sum256([]byte(key)))
-	info, err := os.Stat(filepath.Join(bucket, MetaTmpMultipartDir, container, uploadID))
+	info, err := os.Stat(p.ObjectPath(bucket, filepath.Join(MetaTmpMultipartDir, container, uploadID)))
 	if errors.Is(err, fs.ErrNotExist) || isErrNotDir(err) {
 		return lifecycle.Candidate{}, lifecycle.ErrConflict
 	}

@@ -16,6 +16,8 @@ package iamutil
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/tls"
@@ -269,14 +271,14 @@ func TestVerifyOIDCConnection(t *testing.T) {
 		// net/http/internal/testcert), and it is self-signed, so it forms a
 		// valid one-certificate chain rooted at itself for that name.
 		cs := tls.ConnectionState{PeerCertificates: chain, ServerName: "example.com"}
-		if err := verifyOIDCConnection(cs, []string{thumbprint}); err != nil {
+		if err := verifyOIDCConnection(cs, []string{thumbprint}, OIDCEndpointPolicy{}); err != nil {
 			t.Fatalf("expected pinned thumbprint to be accepted for a matching hostname: %v", err)
 		}
 	})
 
 	t.Run("matching pinned thumbprint does not bypass hostname verification", func(t *testing.T) {
 		cs := tls.ConnectionState{PeerCertificates: chain, ServerName: "totally-different-host.example"}
-		if err := verifyOIDCConnection(cs, []string{thumbprint}); err == nil {
+		if err := verifyOIDCConnection(cs, []string{thumbprint}, OIDCEndpointPolicy{}); err == nil {
 			t.Fatal("expected pinned thumbprint to still be rejected for a non-matching hostname")
 		}
 	})
@@ -290,30 +292,72 @@ func TestVerifyOIDCConnection(t *testing.T) {
 
 		forged := append([]*x509.Certificate{unrelatedLeaf}, chain...)
 		cs := tls.ConnectionState{PeerCertificates: forged, ServerName: "example.com"}
-		if err := verifyOIDCConnection(cs, []string{thumbprint}); err == nil {
+		if err := verifyOIDCConnection(cs, []string{thumbprint}, OIDCEndpointPolicy{}); err == nil {
 			t.Fatal("expected forged chain (unrelated leaf + appended pinned cert) to be rejected")
 		}
 	})
 
 	t.Run("non-matching thumbprint falls back to standard verification and fails", func(t *testing.T) {
 		cs := tls.ConnectionState{PeerCertificates: chain, ServerName: "example.com"}
-		if err := verifyOIDCConnection(cs, []string{"0000000000000000000000000000000000000000"}); err == nil {
+		if err := verifyOIDCConnection(cs, []string{"0000000000000000000000000000000000000000"}, OIDCEndpointPolicy{}); err == nil {
 			t.Fatal("expected standard verification to fail for a self-signed cert not in the system pool")
 		}
 	})
 
 	t.Run("no thumbprints falls back to standard verification and fails", func(t *testing.T) {
 		cs := tls.ConnectionState{PeerCertificates: chain, ServerName: "example.com"}
-		if err := verifyOIDCConnection(cs, nil); err == nil {
+		if err := verifyOIDCConnection(cs, nil, OIDCEndpointPolicy{}); err == nil {
 			t.Fatal("expected standard verification to fail for a self-signed cert not in the system pool")
 		}
 	})
 
 	t.Run("no certificates presented", func(t *testing.T) {
-		if err := verifyOIDCConnection(tls.ConnectionState{}, nil); err == nil {
+		if err := verifyOIDCConnection(tls.ConnectionState{}, nil, OIDCEndpointPolicy{}); err == nil {
 			t.Fatal("expected error when no certificate is presented")
 		}
 	})
+
+	t.Run("insecure transport accepts a chain every other case rejects", func(t *testing.T) {
+		insecure := OIDCEndpointPolicy{AllowInsecureTransport: true}
+		// Untrusted chain, wrong hostname, and no pinned thumbprint - each
+		// on its own is a rejection above.
+		cs := tls.ConnectionState{PeerCertificates: chain, ServerName: "totally-different-host.example"}
+		if err := verifyOIDCConnection(cs, nil, insecure); err != nil {
+			t.Fatalf("expected AllowInsecureTransport to accept any chain: %v", err)
+		}
+	})
+
+	t.Run("insecure transport still requires a certificate", func(t *testing.T) {
+		insecure := OIDCEndpointPolicy{AllowInsecureTransport: true}
+		if err := verifyOIDCConnection(tls.ConnectionState{}, nil, insecure); err == nil {
+			t.Fatal("expected error when no certificate is presented at all")
+		}
+	})
+}
+
+func TestIsFetchableOIDCEndpoint(t *testing.T) {
+	insecure := OIDCEndpointPolicy{AllowInsecureTransport: true}
+	tests := []struct {
+		rawURL string
+		policy OIDCEndpointPolicy
+		want   bool
+	}{
+		{"https://example.com/keys", OIDCEndpointPolicy{}, true},
+		{"http://example.com/keys", OIDCEndpointPolicy{}, false},
+		{"http://127.0.0.1:8080/keys", insecure, true},
+		{"https://127.0.0.1:8080/keys", insecure, true},
+		{"file:///etc/passwd", insecure, false},
+		{"//example.com/keys", insecure, false},
+		// AllowPrivateEndpoints alone is about addresses, not schemes.
+		{"http://10.0.0.1/keys", OIDCEndpointPolicy{AllowPrivateEndpoints: true}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.rawURL, func(t *testing.T) {
+			if got := isFetchableOIDCEndpoint(tt.rawURL, tt.policy); got != tt.want {
+				t.Errorf("isFetchableOIDCEndpoint(%q, %+v) = %v, want %v", tt.rawURL, tt.policy, got, tt.want)
+			}
+		})
+	}
 }
 
 func TestVerifySignatureWithKeys(t *testing.T) {
@@ -528,27 +572,31 @@ func TestValidateDiscoveryIssuer(t *testing.T) {
 }
 
 func TestJWKSCacheKeyBindsThumbprints(t *testing.T) {
-	base := jwksCacheKey("example.com", []string{"aaaa"})
+	base := jwksCacheKey("example.com", []string{"aaaa"}, OIDCEndpointPolicy{})
 
-	if got := jwksCacheKey("example.com", []string{"bbbb"}); got == base {
+	if got := jwksCacheKey("example.com", []string{"bbbb"}, OIDCEndpointPolicy{}); got == base {
 		t.Errorf("jwksCacheKey did not change when thumbprint changed: %q", got)
 	}
-	if got := jwksCacheKey("example.com", nil); got == base {
+	if got := jwksCacheKey("example.com", nil, OIDCEndpointPolicy{}); got == base {
 		t.Errorf("jwksCacheKey did not change when thumbprint was removed: %q", got)
 	}
-	if got := jwksCacheKey("other.example.com", []string{"aaaa"}); got == base {
+	if got := jwksCacheKey("other.example.com", []string{"aaaa"}, OIDCEndpointPolicy{}); got == base {
 		t.Errorf("jwksCacheKey did not change when issuer changed: %q", got)
+	}
+	overridden := OIDCEndpointPolicy{DiscoveryURLs: map[string]string{"example.com": "https://oidc.internal/.well-known/openid-configuration"}}
+	if got := jwksCacheKey("example.com", []string{"aaaa"}, overridden); got == base {
+		t.Errorf("jwksCacheKey did not change when the discovery endpoint changed: %q", got)
 	}
 	// Storage doesn't guarantee ThumbprintList order is stable across reads
 	// of an unchanged provider, so the key must not depend on input order.
-	if got := jwksCacheKey("example.com", []string{"bbbb", "aaaa"}); got != jwksCacheKey("example.com", []string{"aaaa", "bbbb"}) {
+	if got := jwksCacheKey("example.com", []string{"bbbb", "aaaa"}, OIDCEndpointPolicy{}); got != jwksCacheKey("example.com", []string{"aaaa", "bbbb"}, OIDCEndpointPolicy{}) {
 		t.Errorf("jwksCacheKey is sensitive to thumbprint order: %q", got)
 	}
 }
 
 func TestForceRefreshJWKSCacheGatesFailedAttempts(t *testing.T) {
 	issuer := "localhost"
-	key := jwksCacheKey(issuer, nil)
+	key := jwksCacheKey(issuer, nil, OIDCEndpointPolicy{})
 	jwksCacheMu.Lock()
 	delete(jwksCache, key)
 	jwksCacheMu.Unlock()
@@ -560,7 +608,7 @@ func TestForceRefreshJWKSCacheGatesFailedAttempts(t *testing.T) {
 
 	ctx := context.Background()
 
-	if _, err := forceRefreshJWKSCache(ctx, issuer, nil); err == nil {
+	if _, err := forceRefreshJWKSCache(ctx, issuer, nil, OIDCEndpointPolicy{}); err == nil {
 		t.Fatal("forceRefreshJWKSCache() = nil error, want an error for a disallowed loopback target")
 	}
 
@@ -575,7 +623,7 @@ func TestForceRefreshJWKSCacheGatesFailedAttempts(t *testing.T) {
 	// A second forced refresh within jwksMinForcedRefreshInterval must be
 	// gated - failing immediately with no cached keys to fall back on -
 	// rather than attempting another fetch.
-	if _, err := forceRefreshJWKSCache(ctx, issuer, nil); err == nil {
+	if _, err := forceRefreshJWKSCache(ctx, issuer, nil, OIDCEndpointPolicy{}); err == nil {
 		t.Fatal("forceRefreshJWKSCache() = nil error on gated retry, want an error (no cached keys available)")
 	}
 	jwksCacheMu.Lock()
@@ -584,4 +632,47 @@ func TestForceRefreshJWKSCacheGatesFailedAttempts(t *testing.T) {
 	if !after.Equal(before) {
 		t.Errorf("forceRefreshJWKSCache re-attempted a fetch within jwksMinForcedRefreshInterval: lastForcedRefresh changed from %v to %v", before, after)
 	}
+}
+
+func TestJwkPublicKeyEC(t *testing.T) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate EC key: %v", err)
+	}
+	byteLen := (priv.Curve.Params().BitSize + 7) / 8
+	// Uncompressed point: 0x04 || X || Y. Derived via PublicKey.Bytes
+	// rather than the deprecated X/Y fields directly.
+	pointBytes, err := priv.PublicKey.Bytes()
+	if err != nil {
+		t.Fatalf("encode EC public key: %v", err)
+	}
+	validX := base64.RawURLEncoding.EncodeToString(pointBytes[1 : 1+byteLen])
+	validY := base64.RawURLEncoding.EncodeToString(pointBytes[1+byteLen:])
+
+	t.Run("valid coordinates round-trip to the same key", func(t *testing.T) {
+		k := jwk{Kty: "EC", Crv: "P-256", X: validX, Y: validY}
+		pub, err := k.publicKey()
+		if err != nil {
+			t.Fatalf("publicKey() error = %v", err)
+		}
+		ecPub, ok := pub.(*ecdsa.PublicKey)
+		if !ok {
+			t.Fatalf("publicKey() returned %T, want *ecdsa.PublicKey", pub)
+		}
+		if !ecPub.Equal(&priv.PublicKey) {
+			t.Fatalf("publicKey() returned a key that doesn't match the source key")
+		}
+	})
+
+	// Regression test: an oversized "x"/"y" JWK field (no length check
+	// existed before) used to panic in big.Int.FillBytes instead of
+	// returning an error, which took down the request instead of failing
+	// cleanly with an "invalid identity token" style error.
+	t.Run("oversized coordinate errors instead of panicking", func(t *testing.T) {
+		oversized := base64.RawURLEncoding.EncodeToString(make([]byte, byteLen+1))
+		k := jwk{Kty: "EC", Crv: "P-256", X: oversized, Y: validY}
+		if _, err := k.publicKey(); err == nil {
+			t.Fatal("publicKey() error = nil, want an error for an oversized x coordinate")
+		}
+	})
 }

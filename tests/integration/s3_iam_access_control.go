@@ -15,7 +15,9 @@
 package integration
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -374,7 +376,7 @@ func S3IAMAccessControl_multiple_inline_policies_combine(s *S3Conf) error {
 
 // S3IAMAccessControl_bucket_policy_allows_without_identity_policy verifies
 // the resource side is independently sufficient too: a bucket policy naming
-// the user's access key grants the request with no identity policy at all.
+// the user's ARN grants the request with no identity policy at all.
 func S3IAMAccessControl_bucket_policy_allows_without_identity_policy(s *S3Conf) error {
 	testName := "S3IAMAccessControl_bucket_policy_allows_without_identity_policy"
 	return s3IAMActionHandler(s, testName, func(root *iam.Client, bucket string) error {
@@ -385,7 +387,7 @@ func S3IAMAccessControl_bucket_policy_allows_without_identity_policy(s *S3Conf) 
 		defer cleanup()
 
 		if err := putBucketPolicyDoc(s, bucket, bucketStatement{
-			Effect: "Allow", Principal: user.conf.awsID, Action: actS3PutObject, Resource: objectsArn(bucket),
+			Effect: "Allow", Principal: user.arn, Action: actS3PutObject, Resource: objectsArn(bucket),
 		}); err != nil {
 			return err
 		}
@@ -416,7 +418,7 @@ func S3IAMAccessControl_bucket_policy_explicit_deny(s *S3Conf) error {
 		defer cleanup()
 
 		if err := putBucketPolicyDoc(s, bucket, bucketStatement{
-			Effect: "Deny", Principal: user.conf.awsID, Action: actS3GetObject, Resource: objectsArn(bucket),
+			Effect: "Deny", Principal: user.arn, Action: actS3GetObject, Resource: objectsArn(bucket),
 		}); err != nil {
 			return err
 		}
@@ -424,10 +426,7 @@ func S3IAMAccessControl_bucket_policy_explicit_deny(s *S3Conf) error {
 		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
 		_, err = user.client.GetObject(ctx, &s3.GetObjectInput{Bucket: &bucket, Key: getPtr("obj")})
 		cancel()
-		// The resource-based denial names the access key, not the ARN:
-		// bucket-policy principals are access-key-based for every backend,
-		// so the gateway has no ARN in hand at that point.
-		return checkApiErr(err, wantExplicitResourceDeny(user.conf.awsID, actS3GetObject, objectArn(bucket, "obj")))
+		return checkApiErr(err, wantExplicitResourceDeny(user.arn, actS3GetObject, objectArn(bucket, "obj")))
 	})
 }
 
@@ -470,16 +469,16 @@ func S3IAMAccessControl_policy_combinations(s *S3Conf) error {
 				return wantExplicitIdentityDeny(u.arn, actS3GetObject, objectArn(bucket, "obj"))
 			}},
 			{identity: silent, resource: deny, wantErr: func(u *s3IAMPrincipal) s3err.S3Error {
-				return wantExplicitResourceDeny(u.conf.awsID, actS3GetObject, objectArn(bucket, "obj"))
+				return wantExplicitResourceDeny(u.arn, actS3GetObject, objectArn(bucket, "obj"))
 			}},
 			{identity: allow, resource: deny, wantErr: func(u *s3IAMPrincipal) s3err.S3Error {
-				return wantExplicitResourceDeny(u.conf.awsID, actS3GetObject, objectArn(bucket, "obj"))
+				return wantExplicitResourceDeny(u.arn, actS3GetObject, objectArn(bucket, "obj"))
 			}},
 			// A Deny on both sides is reported as the resource-based one:
 			// VerifyAccess evaluates the bucket policy first and returns
 			// immediately, which also saves an IAM round trip.
 			{identity: deny, resource: deny, wantErr: func(u *s3IAMPrincipal) s3err.S3Error {
-				return wantExplicitResourceDeny(u.conf.awsID, actS3GetObject, objectArn(bucket, "obj"))
+				return wantExplicitResourceDeny(u.arn, actS3GetObject, objectArn(bucket, "obj"))
 			}},
 		}
 
@@ -512,7 +511,7 @@ func S3IAMAccessControl_policy_combinations(s *S3Conf) error {
 						effect = "Deny"
 					}
 					if err := putBucketPolicyDoc(s, bucket, bucketStatement{
-						Effect: effect, Principal: user.conf.awsID, Action: actS3GetObject, Resource: objectsArn(bucket),
+						Effect: effect, Principal: user.arn, Action: actS3GetObject, Resource: objectsArn(bucket),
 					}); err != nil {
 						return err
 					}
@@ -857,7 +856,7 @@ func S3IAMAccessControl_governance_bypass_sources(s *S3Conf) error {
 						effect = "Deny"
 					}
 					if err := putBucketPolicyDoc(s, bucket, bucketStatement{
-						Effect: effect, Principal: user.conf.awsID,
+						Effect: effect, Principal: user.arn,
 						Action: actS3BypassGovernance, Resource: objectsArn(bucket),
 					}); err != nil {
 						return err
@@ -984,8 +983,7 @@ func S3IAMAccessControl_compliance_mode_not_bypassable(s *S3Conf) error {
 // S3IAMAccessControl_delete_objects_authorizes_each_key verifies the batch
 // DeleteObjects path authorizes s3:DeleteObject against each object's own
 // ARN, the way real AWS does — a policy naming only "bucket/*" is
-// sufficient — and that it supports partial success: verified live against
-// real AWS (niksis02, account 792168558830), a key outside the granted
+// sufficient — and that it supports partial success: a key outside the granted
 // prefix denies only that key, reported in the response's Errors list, while
 // every other key in the same batch is still deleted and reported in
 // Deleted. Both lists preserve the order the keys were requested in.
@@ -1046,18 +1044,10 @@ func S3IAMAccessControl_delete_objects_authorizes_each_key(s *S3Conf) error {
 // S3IAMAccessControl_delete_objects_version_needs_separate_permission
 // verifies that naming a VersionId in a DeleteObjects entry is authorized
 // against s3:DeleteObjectVersion, a distinct permission from the
-// s3:DeleteObject a keyed (unversioned) delete needs — verified live against
-// real AWS (niksis02, account 792168558830): a policy granting only
+// s3:DeleteObject a keyed (unversioned) delete needs - a policy granting only
 // s3:DeleteObject denies the versioned deletes in a batch while its keyed
 // deletes in the same batch still succeed, each independently, matching the
 // single-object DELETE path's existing behavior for the same distinction.
-//
-// The denial happens at authorization, before the backend ever resolves the
-// named version, so this doesn't need a real object version (and the
-// gateway this test group runs against has no --versioning-dir configured
-// to produce one): an arbitrary VersionId is enough to exercise the
-// s3:DeleteObjectVersion check and prove the batch still partially
-// succeeds.
 func S3IAMAccessControl_delete_objects_version_needs_separate_permission(s *S3Conf) error {
 	testName := "S3IAMAccessControl_delete_objects_version_needs_separate_permission"
 	return s3IAMActionHandler(s, testName, func(root *iam.Client, bucket string) error {
@@ -1105,6 +1095,181 @@ func S3IAMAccessControl_delete_objects_version_needs_separate_permission(s *S3Co
 			return fmt.Errorf("expected the keyed delete to succeed, got %+v", out.Deleted)
 		}
 		return nil
+	})
+}
+
+// S3IAMAccessControl_delete_objects_bucket_policy_deny_per_key verifies a
+// bucket-policy Deny settles only the key it names. DeleteObjects is a
+// partial-success API, so every key is authorized on its own: a Deny on one
+// key is reported against that key and leaves every other key to be
+// evaluated on its own merits — an explicitly denied key never lets the
+// keys after it through unauthorized.
+func S3IAMAccessControl_delete_objects_bucket_policy_deny_per_key(s *S3Conf) error {
+	testName := "S3IAMAccessControl_delete_objects_bucket_policy_deny_per_key"
+	return s3IAMActionHandler(s, testName, func(root *iam.Client, bucket string) error {
+		user, cleanup, err := newS3IAMUser(root, s, map[string]string{
+			"p": policyDoc(accessStatement{
+				Effect: "Allow", Action: actS3DeleteObject,
+				Resource: objectArn(bucket, "allowed/*"),
+			}),
+		})
+		if err != nil {
+			return err
+		}
+		defer cleanup()
+
+		// Two Deny statements, so a batch can carry two explicitly denied
+		// keys — the second one proves the first didn't end the evaluation.
+		if err := putBucketPolicyDoc(s, bucket,
+			bucketStatement{
+				Effect: "Deny", Principal: user.arn,
+				Action: actS3DeleteObject, Resource: objectArn(bucket, "protected/*"),
+			},
+			bucketStatement{
+				Effect: "Deny", Principal: user.arn,
+				Action: actS3DeleteObject, Resource: objectArn(bucket, "vault/*"),
+			},
+		); err != nil {
+			return err
+		}
+
+		// The three denial shapes this group's keys produce: "protected/"
+		// and "vault/" are explicitly denied by the bucket policy, "secret/"
+		// is denied for want of any grant, and "allowed/" is the only prefix
+		// the identity policy permits.
+		resourceDeny := func(key string) keyDenial {
+			return keyDenial{key, wantExplicitResourceDeny(user.arn, actS3DeleteObject, objectArn(bucket, key))}
+		}
+		implicitDeny := func(key string) keyDenial {
+			return keyDenial{key, wantImplicitDeny(user.arn, actS3DeleteObject, objectArn(bucket, key))}
+		}
+
+		for _, tc := range []struct {
+			name        string
+			keys        []string
+			wantErrs    []keyDenial
+			wantDeleted []string
+		}{
+			{
+				name:     "a bucket-policy deny and an unauthorized key",
+				keys:     []string{"protected/x", "secret/z"},
+				wantErrs: []keyDenial{resourceDeny("protected/x"), implicitDeny("secret/z")},
+			},
+			{
+				name:        "a bucket-policy deny and an authorized key",
+				keys:        []string{"protected/x", "allowed/w"},
+				wantErrs:    []keyDenial{resourceDeny("protected/x")},
+				wantDeleted: []string{"allowed/w"},
+			},
+			{
+				name:     "two bucket-policy denies",
+				keys:     []string{"protected/x", "vault/y"},
+				wantErrs: []keyDenial{resourceDeny("protected/x"), resourceDeny("vault/y")},
+			},
+			// The same batches with the keys reversed: the outcome depends
+			// on each key, never on where in the batch a denial first
+			// appeared.
+			{
+				name:     "an unauthorized key before a bucket-policy deny",
+				keys:     []string{"secret/z", "protected/x"},
+				wantErrs: []keyDenial{implicitDeny("secret/z"), resourceDeny("protected/x")},
+			},
+			{
+				name:        "an authorized key before a bucket-policy deny",
+				keys:        []string{"allowed/w", "protected/x"},
+				wantErrs:    []keyDenial{resourceDeny("protected/x")},
+				wantDeleted: []string{"allowed/w"},
+			},
+			{
+				name:     "two bucket-policy denies, reversed",
+				keys:     []string{"vault/y", "protected/x"},
+				wantErrs: []keyDenial{resourceDeny("vault/y"), resourceDeny("protected/x")},
+			},
+		} {
+			if err := func() error {
+				// Root rewrites every key before each case: a case that
+				// deletes one must not change what the next one sees.
+				if _, err := putObjects(s.GetClient(), []string{"protected/x", "vault/y", "secret/z", "allowed/w"}, bucket); err != nil {
+					return err
+				}
+
+				out, err := deleteObjectsBatch(user.client, bucket, tc.keys...)
+				if err != nil {
+					return fmt.Errorf("expected DeleteObjects to succeed with per-object denials, not fail outright: %w", err)
+				}
+				if err := checkDeletedKeysInOrder(out.Deleted, tc.wantDeleted); err != nil {
+					return err
+				}
+				return checkDeleteObjectsErrsInOrder(out.Errors, tc.wantErrs)
+			}(); err != nil {
+				return fmt.Errorf("%s: %w", tc.name, err)
+			}
+		}
+		return nil
+	})
+}
+
+// S3IAMAccessControl_delete_objects_deny_across_versioned_split verifies a
+// denial in one half of a batch doesn't authorize the other half. A batch is
+// split by action — keyed entries are authorized against s3:DeleteObject,
+// entries naming a VersionId against s3:DeleteObjectVersion — and each half
+// is evaluated separately, so a denial has to settle its own key in its own
+// half and nothing else: not the keys after it, and not the keys in the
+// other half.
+func S3IAMAccessControl_delete_objects_deny_across_versioned_split(s *S3Conf) error {
+	testName := "S3IAMAccessControl_delete_objects_deny_across_versioned_split"
+	return s3IAMActionHandler(s, testName, func(root *iam.Client, bucket string) error {
+		if _, err := putObjects(s.GetClient(), []string{"protected/x", "secret/z", "allowed/w"}, bucket); err != nil {
+			return err
+		}
+
+		user, cleanup, err := newS3IAMUser(root, s, map[string]string{
+			"p": policyDoc(accessStatement{
+				Effect: "Allow", Action: actS3DeleteObject,
+				Resource: objectArn(bucket, "allowed/*"),
+			}),
+		})
+		if err != nil {
+			return err
+		}
+		defer cleanup()
+
+		if err := putBucketPolicyDoc(s, bucket, bucketStatement{
+			Effect: "Deny", Principal: user.arn,
+			Action:   []string{actS3DeleteObject, actS3DeleteObjectVersion},
+			Resource: objectArn(bucket, "protected/*"),
+		}); err != nil {
+			return err
+		}
+
+		// Both halves interleaved, each led by its explicitly denied key, so
+		// that a leak in either half shows up as a key deleted or missing
+		// from Errors.
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		out, err := user.client.DeleteObjects(ctx, &s3.DeleteObjectsInput{
+			Bucket: &bucket,
+			Delete: &types.Delete{Objects: []types.ObjectIdentifier{
+				{Key: aws.String("protected/x")},
+				{Key: aws.String("protected/v"), VersionId: aws.String("some-version-id")},
+				{Key: aws.String("secret/z")},
+				{Key: aws.String("other/v"), VersionId: aws.String("some-version-id")},
+				{Key: aws.String("allowed/w")},
+			}},
+		})
+		cancel()
+		if err != nil {
+			return fmt.Errorf("expected DeleteObjects to succeed with per-object denials, not fail outright: %w", err)
+		}
+
+		if err := checkDeletedKeysInOrder(out.Deleted, []string{"allowed/w"}); err != nil {
+			return err
+		}
+		return checkDeleteObjectsErrsInOrder(out.Errors, []keyDenial{
+			{"protected/x", wantExplicitResourceDeny(user.arn, actS3DeleteObject, objectArn(bucket, "protected/x"))},
+			{"protected/v", wantExplicitResourceDeny(user.arn, actS3DeleteObjectVersion, objectArn(bucket, "protected/v"))},
+			{"secret/z", wantImplicitDeny(user.arn, actS3DeleteObject, objectArn(bucket, "secret/z"))},
+			{"other/v", wantImplicitDeny(user.arn, actS3DeleteObjectVersion, objectArn(bucket, "other/v"))},
+		})
 	})
 }
 
@@ -1884,21 +2049,568 @@ func S3IAMAccessControl_inactive_and_deleted_credentials(s *S3Conf) error {
 	})
 }
 
-// S3IAMAccessControl_bucket_policy_unknown_principal_rejected verifies
-// PutBucketPolicy validates its principals against the IAM service, so a
-// policy naming somebody who doesn't exist is rejected instead of being
-// stored as a statement that can never match.
-func S3IAMAccessControl_bucket_policy_unknown_principal_rejected(s *S3Conf) error {
-	testName := "S3IAMAccessControl_bucket_policy_unknown_principal_rejected"
+// S3IAMAccessControl_access_key_last_used_records_s3 covers last-used
+// tracking for the S3 data plane: an IAM user's S3 request is recorded
+// against the access key that signed it, with the "s3" service name and the
+// gateway's region — neither of which the IAM control plane can produce.
+func S3IAMAccessControl_access_key_last_used_records_s3(s *S3Conf) error {
+	testName := "S3IAMAccessControl_access_key_last_used_records_s3"
 	return s3IAMActionHandler(s, testName, func(root *iam.Client, bucket string) error {
-		err := putBucketPolicyDoc(s, bucket, bucketStatement{
-			Effect: "Allow", Principal: "AKIADOESNOTEXIST", Action: actS3GetObject, Resource: objectsArn(bucket),
+		user, cleanup, err := newS3IAMUser(root, s, map[string]string{
+			"p": policyDoc(accessStatement{
+				Effect: "Allow", Action: actS3ListBucket, Resource: []string{bucketArn(bucket)},
+			}),
 		})
-		return checkApiErr(err, s3err.APIError{
-			Code:           "MalformedPolicy",
-			Description:    "Invalid principal in policy",
-			HTTPStatusCode: 400,
+		if err != nil {
+			return err
+		}
+		defer cleanup()
+
+		accessKeyID := user.conf.awsID
+		before, err := getIAMAccessKeyLastUsed(root, accessKeyID)
+		if err != nil {
+			return err
+		}
+		if before.AccessKeyLastUsed.LastUsedDate != nil {
+			return fmt.Errorf("expected a freshly created access key to be unused, instead got %v", before.AccessKeyLastUsed.LastUsedDate)
+		}
+
+		start := time.Now().UTC().Add(-time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		_, err = user.client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{Bucket: &bucket})
+		cancel()
+		if err != nil {
+			return fmt.Errorf("expected ListObjects to be allowed by the identity policy: %w", err)
+		}
+
+		after, err := getIAMAccessKeyLastUsed(root, accessKeyID)
+		if err != nil {
+			return err
+		}
+		lastUsed := after.AccessKeyLastUsed
+		if lastUsed.LastUsedDate == nil {
+			return fmt.Errorf("expected the s3 request to record an access key last used date")
+		}
+		if lastUsed.LastUsedDate.Before(start) {
+			return fmt.Errorf("expected access key last used date to be at or after %v, instead got %v", start, *lastUsed.LastUsedDate)
+		}
+		if aws.ToString(lastUsed.ServiceName) != "s3" {
+			return fmt.Errorf("expected access key last used service name to be %q, instead got %q", "s3", aws.ToString(lastUsed.ServiceName))
+		}
+		if aws.ToString(lastUsed.Region) != s.awsRegion {
+			return fmt.Errorf("expected access key last used region to be %q, instead got %q", s.awsRegion, aws.ToString(lastUsed.Region))
+		}
+
+		return nil
+	})
+}
+
+// S3IAMAccessControl_condition_if_none_match_required is AWS's documented
+// "enforce conditional writes" pattern expressed as an identity policy: an
+// unconditional Allow paired with a Deny that fires whenever the key is
+// absent.
+func S3IAMAccessControl_condition_if_none_match_required(s *S3Conf) error {
+	testName := "S3IAMAccessControl_condition_if_none_match_required"
+	return s3IAMActionHandler(s, testName, func(root *iam.Client, bucket string) error {
+		user, cleanup, err := newS3IAMUser(root, s, map[string]string{
+			"p": policyDoc(
+				accessStatement{Effect: "Allow", Action: actS3PutObject, Resource: objectsArn(bucket)},
+				accessStatement{
+					Effect: "Deny", Action: actS3PutObject, Resource: objectsArn(bucket),
+					Condition: cond("Null", "s3:if-none-match", "true"),
+				},
+			),
 		})
+		if err != nil {
+			return err
+		}
+		defer cleanup()
+
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		_, err = user.client.PutObject(ctx, &s3.PutObjectInput{
+			Bucket: &bucket,
+			Key:    getPtr("unconditional"),
+			Body:   bytes.NewReader([]byte("data")),
+		})
+		cancel()
+		if err := checkApiErr(err, wantExplicitIdentityDeny(user.arn, actS3PutObject, objectArn(bucket, "unconditional"))); err != nil {
+			return fmt.Errorf("an upload without If-None-Match must be denied: %w", err)
+		}
+
+		ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+		_, err = user.client.PutObject(ctx, &s3.PutObjectInput{
+			Bucket:      &bucket,
+			Key:         getPtr("conditional"),
+			Body:        bytes.NewReader([]byte("data")),
+			IfNoneMatch: getPtr("*"),
+		})
+		cancel()
+		if err != nil {
+			return fmt.Errorf("an upload carrying If-None-Match must be allowed: %w", err)
+		}
+
+		// Still authorized once the key exists; only the precondition
+		// itself fails now, which the policy has no say in.
+		ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+		_, err = user.client.PutObject(ctx, &s3.PutObjectInput{
+			Bucket:      &bucket,
+			Key:         getPtr("conditional"),
+			Body:        bytes.NewReader([]byte("data")),
+			IfNoneMatch: getPtr("*"),
+		})
+		cancel()
+		return checkApiErr(err, s3err.GetAPIError(s3err.ErrPreconditionFailed))
+	})
+}
+
+// S3IAMAccessControl_condition_conditional_write_values covers both keys'
+// values on an upload: s3:if-match carries the ETag with its surrounding
+// quotes stripped, and s3:if-none-match carries the only value S3 accepts
+// on a write, the literal "*".
+func S3IAMAccessControl_condition_conditional_write_values(s *S3Conf) error {
+	testName := "S3IAMAccessControl_condition_conditional_write_values"
+	return s3IAMActionHandler(s, testName, func(root *iam.Client, bucket string) error {
+		etag, err := putObjectAndGetETag(s.GetClient(), bucket, "obj")
+		if err != nil {
+			return err
+		}
+		bare := strings.Trim(etag, `"`)
+
+		user, cleanup, err := newS3IAMUser(root, s, nil)
+		if err != nil {
+			return err
+		}
+		defer cleanup()
+
+		for i, tc := range []struct {
+			name      string
+			condition json.RawMessage
+			// ifMatch and ifNoneMatch are the headers the client sends;
+			// S3 rejects a request carrying both.
+			ifMatch     *string
+			ifNoneMatch *string
+			wantAllow   bool
+		}{
+			{
+				name:      "quoted If-Match header matches a bare policy value",
+				condition: cond("StringEquals", "s3:if-match", bare),
+				ifMatch:   &etag,
+				wantAllow: true,
+			},
+			{
+				name:      "unquoted If-Match header matches the same bare policy value",
+				condition: cond("StringEquals", "s3:if-match", bare),
+				ifMatch:   &bare,
+				wantAllow: true,
+			},
+			{
+				name:      "a policy value carrying the quotes never matches",
+				condition: cond("StringEquals", "s3:if-match", etag),
+				ifMatch:   &etag,
+			},
+			{
+				name:      "a different ETag does not match",
+				condition: cond("StringEquals", "s3:if-match", "0123456789abcdef0123456789abcdef"),
+				ifMatch:   &etag,
+			},
+			{
+				name:      "s3:if-match is absent without the header",
+				condition: cond("Null", "s3:if-match", "true"),
+				wantAllow: true,
+			},
+			{
+				name:      "an absent s3:if-match cannot satisfy StringEquals",
+				condition: cond("StringEquals", "s3:if-match", bare),
+			},
+			{
+				// Key names are case-insensitive, values are not.
+				name:      "key name case is ignored",
+				condition: cond("StringEquals", "S3:IF-MATCH", bare),
+				ifMatch:   &etag,
+				wantAllow: true,
+			},
+			{
+				name:        "s3:if-none-match carries the literal wildcard",
+				condition:   cond("StringEquals", "s3:if-none-match", "*"),
+				ifNoneMatch: getPtr("*"),
+				wantAllow:   true,
+			},
+			{
+				// "*" is a literal under StringEquals, so it cannot stand
+				// in for an arbitrary value.
+				name:      "s3:if-none-match is absent without the header",
+				condition: cond("StringEquals", "s3:if-none-match", "*"),
+			},
+			{
+				name:        "one key is absent while the other is present",
+				condition:   cond("Null", "s3:if-match", "true"),
+				ifNoneMatch: getPtr("*"),
+				wantAllow:   true,
+			},
+		} {
+			// An If-None-Match write has to target a key that doesn't exist
+			// yet, or it is authorized and then fails the precondition -
+			// every other case conditions on "obj"'s own ETag.
+			key := "obj"
+			if tc.ifNoneMatch != nil {
+				key = fmt.Sprintf("absent-%v", i)
+			}
+
+			if err := func() error {
+				if err := putS3IAMUserPolicy(root, user, "p", policyDoc(accessStatement{
+					Effect: "Allow", Action: actS3PutObject, Resource: objectsArn(bucket),
+					Condition: tc.condition,
+				})); err != nil {
+					return err
+				}
+
+				ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+				_, err := user.client.PutObject(ctx, &s3.PutObjectInput{
+					Bucket:      &bucket,
+					Key:         &key,
+					Body:        bytes.NewReader([]byte("data")),
+					IfMatch:     tc.ifMatch,
+					IfNoneMatch: tc.ifNoneMatch,
+				})
+				cancel()
+
+				if !tc.wantAllow {
+					return checkApiErr(err, wantImplicitDeny(user.arn, actS3PutObject, objectArn(bucket, key)))
+				}
+				if err != nil {
+					return fmt.Errorf("expected the request to be allowed: %w", err)
+				}
+				// An overwrite may have changed the ETag, so the remaining
+				// cases have to condition on the current one.
+				if etag, err = headObjectETag(s.GetClient(), bucket, "obj"); err != nil {
+					return err
+				}
+				bare = strings.Trim(etag, `"`)
+				return nil
+			}(); err != nil {
+				return fmt.Errorf("%s: %w", tc.name, err)
+			}
+		}
+		return nil
+	})
+}
+
+// S3IAMAccessControl_condition_if_match_delete_object covers the half of
+// s3:if-match that isn't an upload: S3's conditional delete.
+func S3IAMAccessControl_condition_if_match_delete_object(s *S3Conf) error {
+	testName := "S3IAMAccessControl_condition_if_match_delete_object"
+	return s3IAMActionHandler(s, testName, func(root *iam.Client, bucket string) error {
+		etag, err := putObjectAndGetETag(s.GetClient(), bucket, "obj")
+		if err != nil {
+			return err
+		}
+
+		user, cleanup, err := newS3IAMUser(root, s, map[string]string{
+			"p": policyDoc(accessStatement{
+				Effect: "Allow", Action: actS3DeleteObject, Resource: objectsArn(bucket),
+				Condition: cond("StringEquals", "s3:if-match", strings.Trim(etag, `"`)),
+			}),
+		})
+		if err != nil {
+			return err
+		}
+		defer cleanup()
+
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		_, err = user.client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &bucket, Key: getPtr("obj")})
+		cancel()
+		if err := checkApiErr(err, wantImplicitDeny(user.arn, actS3DeleteObject, objectArn(bucket, "obj"))); err != nil {
+			return fmt.Errorf("an unconditional delete must be denied: %w", err)
+		}
+
+		ctx, cancel = context.WithTimeout(context.Background(), shortTimeout)
+		_, err = user.client.DeleteObject(ctx, &s3.DeleteObjectInput{
+			Bucket:  &bucket,
+			Key:     getPtr("obj"),
+			IfMatch: &etag,
+		})
+		cancel()
+		if err != nil {
+			return fmt.Errorf("a delete naming the object's ETag must be allowed: %w", err)
+		}
+		return nil
+	})
+}
+
+// S3IAMAccessControl_condition_if_match_versioned_delete pins the edge of
+// s3:if-match's action set on the identity-policy side, where nothing
+// validates a Condition's key against the action it names. A delete naming
+// a version is authorized as s3:DeleteObjectVersion, which the key doesn't
+// apply to, so it stays absent and a statement demanding it can never be
+// satisfied
+func S3IAMAccessControl_condition_if_match_versioned_delete(s *S3Conf) error {
+	testName := "S3IAMAccessControl_condition_if_match_versioned_delete"
+	return s3IAMActionHandler(s, testName, func(root *iam.Client, bucket string) error {
+		etag, err := putObjectAndGetETag(s.GetClient(), bucket, "obj")
+		if err != nil {
+			return err
+		}
+
+		user, cleanup, err := newS3IAMUser(root, s, map[string]string{
+			"p": policyDoc(accessStatement{
+				Effect: "Allow", Action: actS3DeleteObjectVersion, Resource: objectsArn(bucket),
+				Condition: cond("StringEquals", "s3:if-match", strings.Trim(etag, `"`)),
+			}),
+		})
+		if err != nil {
+			return err
+		}
+		defer cleanup()
+
+		// "null" is the version id every object carries until versioning is
+		// enabled, so this is a versioned delete on any backend.
+		deleteVersion := func(ifMatch string) error {
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			defer cancel()
+			_, err := user.client.DeleteObject(ctx, &s3.DeleteObjectInput{
+				Bucket:    &bucket,
+				Key:       getPtr("obj"),
+				VersionId: getPtr("null"),
+				IfMatch:   &ifMatch,
+			})
+			return err
+		}
+
+		if err := checkApiErr(deleteVersion(etag),
+			wantImplicitDeny(user.arn, actS3DeleteObjectVersion, objectArn(bucket, "obj"))); err != nil {
+			return fmt.Errorf("a versioned delete must leave s3:if-match absent: %w", err)
+		}
+
+		// Absent, not merely different: the same request satisfies a
+		// statement requiring the key to be absent.
+		if err := putS3IAMUserPolicy(root, user, "p", policyDoc(accessStatement{
+			Effect: "Allow", Action: actS3DeleteObjectVersion, Resource: objectsArn(bucket),
+			Condition: cond("Null", "s3:if-match", "true"),
+		})); err != nil {
+			return err
+		}
+
+		// Authorized now, and the header still decides the delete: a
+		// mismatch fails the precondition the policy had no say in.
+		if err := checkApiErr(deleteVersion("0123456789abcdef0123456789abcdef"),
+			s3err.GetAPIError(s3err.ErrPreconditionFailed)); err != nil {
+			return fmt.Errorf("the precondition itself must still be enforced: %w", err)
+		}
+		if err := deleteVersion(etag); err != nil {
+			return fmt.Errorf("a versioned delete naming the object's ETag must be allowed: %w", err)
+		}
+		return nil
+	})
+}
+
+// S3IAMAccessControl_condition_if_match_bucket_level_write pins the last
+// shape a bare PUT can take. A bucket sub-resource write carries none of
+// the object sub-resources, so the request alone looks exactly like an
+// upload; only the action it is authorized under separates the two. The
+// gateway reads no If-Match there, so the key has to stay absent rather
+// than satisfy a statement demanding a conditional write.
+func S3IAMAccessControl_condition_if_match_bucket_level_write(s *S3Conf) error {
+	testName := "S3IAMAccessControl_condition_if_match_bucket_level_write"
+	return s3IAMActionHandler(s, testName, func(root *iam.Client, bucket string) error {
+		etag, err := putObjectAndGetETag(s.GetClient(), bucket, "obj")
+		if err != nil {
+			return err
+		}
+		bareETag := strings.Trim(etag, `"`)
+
+		user, cleanup, err := newS3IAMUser(root, s, map[string]string{
+			"p": policyDoc(accessStatement{
+				Effect: "Allow", Action: actS3PutBucketOwnershipControls, Resource: bucketArn(bucket),
+				Condition: cond("StringEquals", "s3:if-match", bareETag),
+			}),
+		})
+		if err != nil {
+			return err
+		}
+		defer cleanup()
+
+		putOwnership := func() error {
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			defer cancel()
+			_, err := user.client.PutBucketOwnershipControls(ctx, &s3.PutBucketOwnershipControlsInput{
+				Bucket: &bucket,
+				OwnershipControls: &types.OwnershipControls{
+					Rules: []types.OwnershipControlsRule{
+						{ObjectOwnership: types.ObjectOwnershipBucketOwnerPreferred},
+					},
+				},
+			}, withRequestHeader("If-Match", etag))
+			return err
+		}
+
+		if err := checkApiErr(putOwnership(),
+			wantImplicitDeny(user.arn, actS3PutBucketOwnershipControls, bucketArn(bucket))); err != nil {
+			return fmt.Errorf("a bucket-level write must leave s3:if-match absent: %w", err)
+		}
+
+		// Absent, not merely different: the same request satisfies a
+		// statement requiring the key to be absent.
+		if err := putS3IAMUserPolicy(root, user, "p", policyDoc(accessStatement{
+			Effect: "Allow", Action: actS3PutBucketOwnershipControls, Resource: bucketArn(bucket),
+			Condition: cond("Null", "s3:if-match", "true"),
+		})); err != nil {
+			return err
+		}
+		if err := putOwnership(); err != nil {
+			return fmt.Errorf("a bucket-level write must be allowed once the statement stops demanding the key: %w", err)
+		}
+		return nil
+	})
+}
+
+// S3IAMAccessControl_condition_conditional_write_keys_ignore_copies pins
+// the other half of that rule. A copy takes its preconditions from the
+// x-amz-copy-source-if-* headers, so the gateway ignores a plain If-Match or
+// If-None-Match on one — and a policy demanding a conditional write must
+// therefore keep denying copies rather than be satisfied by a header that
+// changes nothing.
+func S3IAMAccessControl_condition_conditional_write_keys_ignore_copies(s *S3Conf) error {
+	testName := "S3IAMAccessControl_condition_conditional_write_keys_ignore_copies"
+	return s3IAMActionHandler(s, testName, func(root *iam.Client, bucket string) error {
+		if _, err := putObjectAndGetETag(s.GetClient(), bucket, "src"); err != nil {
+			return err
+		}
+
+		user, cleanup, err := newS3IAMUser(root, s, map[string]string{
+			"p": policyDoc(
+				accessStatement{Effect: "Allow", Action: actS3GetObject, Resource: objectsArn(bucket)},
+				accessStatement{Effect: "Allow", Action: actS3PutObject, Resource: objectsArn(bucket)},
+				accessStatement{
+					Effect: "Deny", Action: actS3PutObject, Resource: objectsArn(bucket),
+					Condition: cond("Null", "s3:if-none-match", "true"),
+				},
+			),
+		})
+		if err != nil {
+			return err
+		}
+		defer cleanup()
+
+		for _, tc := range []struct {
+			name        string
+			ifNoneMatch *string
+		}{
+			{"a copy without the header", nil},
+			{"a copy carrying the header", getPtr("*")},
+		} {
+			ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+			_, err := user.client.CopyObject(ctx, &s3.CopyObjectInput{
+				Bucket:      &bucket,
+				Key:         getPtr("dst"),
+				CopySource:  getPtr(bucket + "/src"),
+				IfNoneMatch: tc.ifNoneMatch,
+			})
+			cancel()
+			if err := checkApiErr(err, wantExplicitIdentityDeny(user.arn, actS3PutObject, objectArn(bucket, "dst"))); err != nil {
+				return fmt.Errorf("%s: %w", tc.name, err)
+			}
+		}
+		return nil
+	})
+}
+
+// S3IAMAccessControl_condition_if_match_ignores_delete_objects covers the
+// batch delete. DeleteObjects carries one request-level header for the
+// whole batch and the gateway never applies it to any key, so letting it
+// populate s3:if-match would authorize deleting every object in the batch
+// against an ETag nothing checks.
+func S3IAMAccessControl_condition_if_match_ignores_delete_objects(s *S3Conf) error {
+	testName := "S3IAMAccessControl_condition_if_match_ignores_delete_objects"
+	return s3IAMActionHandler(s, testName, func(root *iam.Client, bucket string) error {
+		etag, err := putObjectAndGetETag(s.GetClient(), bucket, "obj")
+		if err != nil {
+			return err
+		}
+
+		user, cleanup, err := newS3IAMUser(root, s, map[string]string{
+			"p": policyDoc(accessStatement{
+				Effect: "Allow", Action: actS3DeleteObject, Resource: objectsArn(bucket),
+				Condition: cond("StringEquals", "s3:if-match", strings.Trim(etag, `"`)),
+			}),
+		})
+		if err != nil {
+			return err
+		}
+		defer cleanup()
+
+		ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+		res, err := user.client.DeleteObjects(ctx, &s3.DeleteObjectsInput{
+			Bucket: &bucket,
+			Delete: &types.Delete{Objects: objectIdentifiers("obj")},
+		})
+		cancel()
+		if err != nil {
+			return err
+		}
+		if len(res.Errors) != 1 || getString(res.Errors[0].Code) != "AccessDenied" {
+			return fmt.Errorf("expected the batch delete to be denied, instead got %+v", res)
+		}
+		return nil
+	})
+}
+
+// S3IAMAccessControl_condition_conditional_write_keys_ignore_reads pins the
+// keys to writes. GET and HEAD take If-Match/If-None-Match too, as ordinary
+// HTTP cache preconditions, and neither may populate the condition context
+// there — otherwise a browser revalidating its cache would decide whether a
+// read is authorized.
+func S3IAMAccessControl_condition_conditional_write_keys_ignore_reads(s *S3Conf) error {
+	testName := "S3IAMAccessControl_condition_conditional_write_keys_ignore_reads"
+	return s3IAMActionHandler(s, testName, func(root *iam.Client, bucket string) error {
+		etag, err := putObjectAndGetETag(s.GetClient(), bucket, "obj")
+		if err != nil {
+			return err
+		}
+
+		user, cleanup, err := newS3IAMUser(root, s, nil)
+		if err != nil {
+			return err
+		}
+		defer cleanup()
+
+		for _, tc := range []struct {
+			name      string
+			condition json.RawMessage
+			wantAllow bool
+		}{
+			{"s3:if-match stays absent on a conditional read", cond("Null", "s3:if-match", "true"), true},
+			{"s3:if-none-match stays absent on a conditional read", cond("Null", "s3:if-none-match", "true"), true},
+			{"a read can never satisfy a present-key condition", cond("Null", "s3:if-match", "false"), false},
+			{"nor an equality against the ETag it sent", cond("StringEquals", "s3:if-match", strings.Trim(etag, `"`)), false},
+		} {
+			if err := func() error {
+				if err := putS3IAMUserPolicy(root, user, "p", policyDoc(accessStatement{
+					Effect: "Allow", Action: actS3GetObject, Resource: objectsArn(bucket),
+					Condition: tc.condition,
+				})); err != nil {
+					return err
+				}
+
+				ctx, cancel := context.WithTimeout(context.Background(), shortTimeout)
+				_, err := user.client.GetObject(ctx, &s3.GetObjectInput{
+					Bucket:  &bucket,
+					Key:     getPtr("obj"),
+					IfMatch: &etag,
+				})
+				cancel()
+
+				if !tc.wantAllow {
+					return checkApiErr(err, wantImplicitDeny(user.arn, actS3GetObject, objectArn(bucket, "obj")))
+				}
+				if err != nil {
+					return fmt.Errorf("expected the request to be allowed: %w", err)
+				}
+				return nil
+			}(); err != nil {
+				return fmt.Errorf("%s: %w", tc.name, err)
+			}
+		}
+		return nil
 	})
 }
 

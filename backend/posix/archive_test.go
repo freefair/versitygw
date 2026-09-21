@@ -551,6 +551,11 @@ func TestLifecycleTransitionReconciliationRepairsOfflineStubTimestamp(t *testing
 
 func newArchiveTestBackend(t *testing.T) (*Posix, string, string) {
 	t.Helper()
+	return newArchiveTestBackendWithOptions(t, func(*PosixOpts) {})
+}
+
+func newArchiveTestBackendWithOptions(t *testing.T, configure func(*PosixOpts)) (*Posix, string, string) {
+	t.Helper()
 	original, err := os.Getwd()
 	if err != nil {
 		t.Fatal(err)
@@ -575,12 +580,14 @@ func newArchiveTestBackend(t *testing.T) (*Posix, string, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	backend, err := New(root, store, PosixOpts{
+	opts := PosixOpts{
 		VersioningDir: versionRoot, SideCarDir: sidecar, EncryptionKeyDirectory: keyRoot,
 		EncryptionProvider: provider, ManagedEncryptionProvider: provider,
 		ArchiveTiers:        map[string]string{"GLACIER": archiveRoot},
 		ValidateBucketNames: true, NewDirPerm: 0o755,
-	})
+	}
+	configure(&opts)
+	backend, err := New(root, store, opts)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -52,6 +52,7 @@ const (
 	InvalidArgMetadataDirective
 	InvalidArgTaggingDirective
 	InvalidArgVersionId
+	InvalidArgEmptyVersionId
 	InvalidArgChecksumPart
 	InvalidArgMissingUploadId
 	InvalidArgUploadIdMarker
@@ -59,6 +60,7 @@ const (
 	InvalidArgOnlyAws4HmacSha256
 	InvalidArgDateHeader
 	InvalidArgIndexDocumentSuffix
+	InvalidArgMissingIndexDocumentSuffix
 	InvalidArgErrorDocumentKey
 )
 
@@ -175,6 +177,10 @@ var invalidArgErrResponses = map[InvalidArgErrorCode]InvalidArgumentError{
 		Description:  "Invalid version id specified",
 		ArgumentName: "versionId",
 	},
+	InvalidArgEmptyVersionId: {
+		Description:  "Version id cannot be the empty string",
+		ArgumentName: "versionId",
+	},
 	InvalidArgChecksumPart: {
 		Description:  "Invalid Base64 or multiple checksums present in request",
 		ArgumentName: "Checksum",
@@ -201,6 +207,10 @@ var invalidArgErrResponses = map[InvalidArgErrorCode]InvalidArgumentError{
 	},
 	InvalidArgIndexDocumentSuffix: {
 		Description:  "The IndexDocument Suffix is not well formed",
+		ArgumentName: "IndexDocument",
+	},
+	InvalidArgMissingIndexDocumentSuffix: {
+		Description:  "A value for IndexDocument Suffix must be provided if RedirectAllRequestsTo is empty",
 		ArgumentName: "IndexDocument",
 	},
 	InvalidArgErrorDocumentKey: {

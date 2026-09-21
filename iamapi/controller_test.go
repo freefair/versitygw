@@ -16,12 +16,15 @@ package iamapi
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -34,6 +37,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awsv4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
 	"github.com/gofiber/fiber/v3"
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/versity/versitygw/iamapi/iamerr"
 	"github.com/versity/versitygw/iamapi/internal/iammiddleware"
 	"github.com/versity/versitygw/iamapi/internal/iamutil"
@@ -234,6 +238,157 @@ func TestIAMApiControllerGetUserSelfLookupSessionRejected(t *testing.T) {
 		url.Values{"Action": {"GetUser"}})
 	requireIAMError(t, resp, http.StatusBadRequest, "Sender", "ValidationError",
 		"Must specify userName when calling with non-User credentials")
+}
+
+// TestIAMApiControllerAccessKeyImplicitUserName walks a user through the
+// whole access-key lifecycle without ever naming itself: real IAM resolves
+// the UserName from the access key signing the request.
+func TestIAMApiControllerAccessKeyImplicitUserName(t *testing.T) {
+	server := newIAMControllerTestServer(t)
+	accessKeyID, secret := createTestUserWithAccessKey(t, server, "kate",
+		`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"iam:*","Resource":"*"}]}`)
+
+	resp := doSignedIAMActionAs(t, server, accessKeyID, secret, "", url.Values{"Action": {"CreateAccessKey"}})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("CreateAccessKey status = %d, body=%s", resp.StatusCode, readBody(t, resp))
+	}
+	var createOut iamtypes.CreateAccessKeyResponse
+	unmarshalXML(t, readBody(t, resp), &createOut)
+	created := createOut.Result.AccessKey
+	if created.UserName != "kate" {
+		t.Fatalf("CreateAccessKey UserName = %q, want the calling user %q", created.UserName, "kate")
+	}
+
+	resp = doSignedIAMActionAs(t, server, accessKeyID, secret, "", url.Values{
+		"Action":      {"UpdateAccessKey"},
+		"AccessKeyId": {created.AccessKeyId},
+		"Status":      {"Inactive"},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("UpdateAccessKey status = %d, body=%s", resp.StatusCode, readBody(t, resp))
+	}
+
+	resp = doSignedIAMActionAs(t, server, accessKeyID, secret, "", url.Values{"Action": {"ListAccessKeys"}})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("ListAccessKeys status = %d, body=%s", resp.StatusCode, readBody(t, resp))
+	}
+	var listOut iamtypes.ListAccessKeysResponse
+	unmarshalXML(t, readBody(t, resp), &listOut)
+	keys := listOut.Result.AccessKeyMetadata.Members
+	if len(keys) != 2 {
+		t.Fatalf("ListAccessKeys returned %d keys, want the caller's own 2", len(keys))
+	}
+	for _, key := range keys {
+		if key.UserName != "kate" {
+			t.Fatalf("ListAccessKeys returned a key owned by %q, want only %q's", key.UserName, "kate")
+		}
+		if key.AccessKeyId == created.AccessKeyId && key.Status != iamutil.AccessKeyStatusInactive {
+			t.Fatalf("UpdateAccessKey left key %s Status = %q, want %q", key.AccessKeyId, key.Status, iamutil.AccessKeyStatusInactive)
+		}
+	}
+
+	resp = doSignedIAMActionAs(t, server, accessKeyID, secret, "", url.Values{
+		"Action":      {"DeleteAccessKey"},
+		"AccessKeyId": {created.AccessKeyId},
+	})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("DeleteAccessKey status = %d, body=%s", resp.StatusCode, readBody(t, resp))
+	}
+
+	resp = doIAMAction(t, server, url.Values{"Action": {"ListAccessKeys"}, "UserName": {"kate"}})
+	var remainingOut iamtypes.ListAccessKeysResponse
+	unmarshalXML(t, readBody(t, resp), &remainingOut)
+	remaining := remainingOut.Result.AccessKeyMetadata.Members
+	if len(remaining) != 1 || remaining[0].AccessKeyId == created.AccessKeyId {
+		t.Fatalf("after implicit DeleteAccessKey kate has %#v, want only her original key", remaining)
+	}
+}
+
+// TestIAMApiControllerAccessKeyImplicitUserNameScopedToCaller confirms the
+// inferred UserName is the caller's own and nothing else: another user's
+// access key is simply not found, rather than being updated or deleted.
+func TestIAMApiControllerAccessKeyImplicitUserNameScopedToCaller(t *testing.T) {
+	server := newIAMControllerTestServer(t)
+	accessKeyID, secret := createTestUserWithAccessKey(t, server, "liam",
+		`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"iam:*","Resource":"*"}]}`)
+	otherAccessKeyID, _ := createTestUserWithAccessKey(t, server, "mona", "")
+
+	resp := doSignedIAMActionAs(t, server, accessKeyID, secret, "", url.Values{
+		"Action":      {"UpdateAccessKey"},
+		"AccessKeyId": {otherAccessKeyID},
+		"Status":      {"Inactive"},
+	})
+	requireIAMError(t, resp, http.StatusNotFound, "Sender", "NoSuchEntity",
+		"The Access Key with id "+otherAccessKeyID+" cannot be found")
+
+	resp = doSignedIAMActionAs(t, server, accessKeyID, secret, "", url.Values{
+		"Action":      {"DeleteAccessKey"},
+		"AccessKeyId": {otherAccessKeyID},
+	})
+	requireIAMError(t, resp, http.StatusNotFound, "Sender", "NoSuchEntity",
+		"The Access Key with id "+otherAccessKeyID+" cannot be found")
+
+	resp = doIAMAction(t, server, url.Values{"Action": {"ListAccessKeys"}, "UserName": {"mona"}})
+	var listOut iamtypes.ListAccessKeysResponse
+	unmarshalXML(t, readBody(t, resp), &listOut)
+	if len(listOut.Result.AccessKeyMetadata.Members) != 1 ||
+		listOut.Result.AccessKeyMetadata.Members[0].Status != iamutil.AccessKeyStatusActive {
+		t.Fatalf("mona's keys = %#v, want her single key left Active", listOut.Result.AccessKeyMetadata.Members)
+	}
+}
+
+// TestIAMApiControllerAccessKeyImplicitUserNameSessionRejected confirms an
+// assumed-role session — which has no IAM user of its own to infer — gets
+// IAM's own ValidationError rather than having the action attributed to
+// some arbitrary user.
+func TestIAMApiControllerAccessKeyImplicitUserNameSessionRejected(t *testing.T) {
+	server := newIAMControllerTestServer(t)
+	session := createTestSession(t, server, "role-accesskey",
+		`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"iam:*","Resource":"*"}]}`, "")
+
+	for _, action := range accessKeyImplicitUserNameActions {
+		t.Run(action, func(t *testing.T) {
+			resp := doSignedIAMActionAs(t, server, session.AccessKeyId, session.SecretAccessKey, session.SessionToken,
+				accessKeyActionParams(action))
+			requireIAMError(t, resp, http.StatusBadRequest, "Sender", "ValidationError",
+				"Must specify userName when calling with non-User credentials")
+		})
+	}
+}
+
+// TestIAMApiControllerAccessKeyImplicitUserNameRootRejected covers the
+// gateway's root credential, which is a configured key rather than a stored
+// IAM user and so owns no access keys the IAM API could manage: there is
+// nothing to infer, so UserName stays required.
+func TestIAMApiControllerAccessKeyImplicitUserNameRootRejected(t *testing.T) {
+	server := newIAMControllerTestServer(t)
+
+	for _, action := range accessKeyImplicitUserNameActions {
+		t.Run(action, func(t *testing.T) {
+			resp := doIAMAction(t, server, accessKeyActionParams(action))
+			requireIAMError(t, resp, http.StatusBadRequest, "Sender", "ValidationError",
+				"Must specify userName when calling with non-User credentials")
+		})
+	}
+}
+
+// TestIAMApiControllerAccessKeyEmptyUserNameRejected confirms only an
+// entirely absent UserName is inferred: sending the parameter with an empty
+// value is a validation failure, not a request to act on the caller.
+func TestIAMApiControllerAccessKeyEmptyUserNameRejected(t *testing.T) {
+	server := newIAMControllerTestServer(t)
+	accessKeyID, secret := createTestUserWithAccessKey(t, server, "nate",
+		`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"iam:*","Resource":"*"}]}`)
+
+	for _, action := range accessKeyImplicitUserNameActions {
+		t.Run(action, func(t *testing.T) {
+			params := accessKeyActionParams(action)
+			params.Set("UserName", "")
+			resp := doSignedIAMActionAs(t, server, accessKeyID, secret, "", params)
+			requireIAMError(t, resp, http.StatusBadRequest, "Sender", "ValidationError",
+				"The specified value for userName is invalid. It must contain only alphanumeric characters and/or the following: +=,.@_-")
+		})
+	}
 }
 
 func TestIAMApiControllerCreateUserValidationErrors(t *testing.T) {
@@ -1467,6 +1622,108 @@ func TestIAMApiControllerRoleLifecycle(t *testing.T) {
 		"RoleName": {"my-role"},
 	})
 	requireIAMError(t, missing, http.StatusNotFound, "Sender", "NoSuchEntity", "The role with name my-role cannot be found.")
+}
+
+// TestIAMApiControllerRoleLastUsed covers the RoleLastUsed lifecycle GetRole
+// reports: a role nobody has assumed carries the empty element, and a
+// request authenticated with one of the role's session credentials records
+// that use — the role's counterpart to an access key's GetAccessKeyLastUsed
+// tracking. GetCallerIdentity is the request here because it needs no
+// policy of its own, so this exercises the auth middleware's recording
+// independently of what the role is allowed to do.
+func TestIAMApiControllerRoleLastUsed(t *testing.T) {
+	server := newIAMControllerTestServer(t)
+	session := createTestSession(t, server, "tracked-role",
+		`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"iam:GetUser","Resource":"*"}]}`, "")
+
+	if lastUsed := getRoleLastUsed(t, server, "tracked-role"); lastUsed == nil || lastUsed.LastUsedDate != nil || lastUsed.Region != "" {
+		t.Fatalf("RoleLastUsed before any use = %#v, want the empty element", lastUsed)
+	}
+
+	before := time.Now().UTC().Add(-time.Second)
+	resp := doSignedSTSAction(t, server, session.AccessKeyId, session.SecretAccessKey, session.SessionToken,
+		url.Values{"Action": {"GetCallerIdentity"}})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GetCallerIdentity status = %d, body=%s", resp.StatusCode, readBody(t, resp))
+	}
+
+	lastUsed := getRoleLastUsed(t, server, "tracked-role")
+	if lastUsed == nil || lastUsed.LastUsedDate == nil {
+		t.Fatalf("RoleLastUsed after a session-authenticated request = %#v, want a recorded date", lastUsed)
+	}
+	if lastUsed.LastUsedDate.Before(before) {
+		t.Fatalf("RoleLastUsed.LastUsedDate = %v, want at or after %v", lastUsed.LastUsedDate, before)
+	}
+	if lastUsed.Region != iammiddleware.SigningRegion {
+		t.Fatalf("RoleLastUsed.Region = %q, want %q", lastUsed.Region, iammiddleware.SigningRegion)
+	}
+
+	// ListRoles omits RoleLastUsed entirely, used or not.
+	list := doIAMAction(t, server, url.Values{"Action": {"ListRoles"}})
+	var listOut iamtypes.ListRolesResponse
+	unmarshalXML(t, readBody(t, list), &listOut)
+	if len(listOut.Result.Roles.Members) != 1 || listOut.Result.Roles.Members[0].RoleLastUsed != nil {
+		t.Fatalf("ListRoles members = %#v, want the used role with no RoleLastUsed", listOut.Result.Roles.Members)
+	}
+}
+
+// TestIAMApiControllerRoleLastUsedNotRecordedForReplacedRole confirms a
+// session that outlived its role does not attribute its own use to a
+// same-named replacement role: the session still authenticates (STS
+// credentials are self-contained), but the new role — which it was never
+// minted against — must still report as never used.
+func TestIAMApiControllerRoleLastUsedNotRecordedForReplacedRole(t *testing.T) {
+	server := newIAMControllerTestServer(t)
+	createTestRoleForTrust(t, server, "recreated-role", validTrustPolicy)
+
+	get := doIAMAction(t, server, url.Values{"Action": {"GetRole"}, "RoleName": {"recreated-role"}})
+	var getOut iamtypes.GetRoleResponse
+	unmarshalXML(t, readBody(t, get), &getOut)
+
+	now := time.Now().UTC()
+	session := iamtypes.Session{
+		AccessKeyId:     "ASIAtESTREPLACEDROLE1",
+		SecretAccessKey: "sessionsecret",
+		SessionToken:    "sessiontoken",
+		RoleArn:         getOut.Result.Role.Arn,
+		RoleName:        getOut.Result.Role.RoleName,
+		RoleID:          getOut.Result.Role.RoleID,
+		RoleSessionName: "my-session",
+		CreateDate:      now,
+		Expiration:      now.Add(time.Hour),
+	}
+	if _, err := server.store.CreateSession(context.Background(), session); err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+
+	if resp := doIAMAction(t, server, url.Values{"Action": {"DeleteRole"}, "RoleName": {"recreated-role"}}); resp.StatusCode != http.StatusOK {
+		t.Fatalf("DeleteRole status = %d, body=%s", resp.StatusCode, readBody(t, resp))
+	}
+	createTestRoleForTrust(t, server, "recreated-role", validTrustPolicy)
+
+	resp := doSignedSTSAction(t, server, session.AccessKeyId, session.SecretAccessKey, session.SessionToken,
+		url.Values{"Action": {"GetCallerIdentity"}})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GetCallerIdentity status = %d, body=%s", resp.StatusCode, readBody(t, resp))
+	}
+
+	if lastUsed := getRoleLastUsed(t, server, "recreated-role"); lastUsed == nil || lastUsed.LastUsedDate != nil {
+		t.Fatalf("replacement role RoleLastUsed = %#v, want the empty element", lastUsed)
+	}
+}
+
+func getRoleLastUsed(t *testing.T, server *IAMApiServer, roleName string) *iamtypes.RoleLastUsed {
+	t.Helper()
+	resp := doIAMAction(t, server, url.Values{"Action": {"GetRole"}, "RoleName": {roleName}})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GetRole status = %d, body=%s", resp.StatusCode, readBody(t, resp))
+	}
+	var out iamtypes.GetRoleResponse
+	unmarshalXML(t, readBody(t, resp), &out)
+	if out.Result.Role == nil {
+		t.Fatal("GetRole returned no role")
+	}
+	return out.Result.Role.RoleLastUsed
 }
 
 func TestIAMApiControllerRoleTagLifecycle(t *testing.T) {
@@ -3377,6 +3634,349 @@ func TestIAMApiControllerCreateOIDCProviderAutoFetchSSRFGuard(t *testing.T) {
 	})
 	requireIAMError(t, resp, http.StatusBadRequest, "Sender", "OpenIdIdpCommunicationError",
 		"Could not connect to https://127.0.0.1")
+}
+
+// newIAMControllerTestServerWith is newIAMControllerTestServer for the tests
+// that need a non-default server option.
+func newIAMControllerTestServerWith(t *testing.T, opts ...Option) *IAMApiServer {
+	t.Helper()
+
+	store, err := storage.New(storage.Config{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("storage.New: %v", err)
+	}
+	server, err := New(store, testRoot, append([]Option{WithQuiet()}, opts...)...)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	return server
+}
+
+// TestIAMApiControllerCreateOIDCProviderEndpointRelaxations covers both
+// endpoint-relaxation options end to end through the HTTP action handler:
+// the two Url shapes an IdP on an isolated network needs (an explicit port,
+// and plaintext http) are rejected by default and accepted once the
+// corresponding option is set — including the record each one leaves behind,
+// since the stored Url is what a later token's iss claim is matched against.
+func TestIAMApiControllerCreateOIDCProviderEndpointRelaxations(t *testing.T) {
+	const thumbprint = "6938fd4d98bab03faadb97b34396831e3780aea1"
+
+	create := func(t *testing.T, server *IAMApiServer, providerURL string, withThumbprint bool) *http.Response {
+		t.Helper()
+		params := url.Values{
+			"Action": {"CreateOpenIDConnectProvider"},
+			"Url":    {providerURL},
+		}
+		if withThumbprint {
+			params.Set("ThumbprintList.member.1", thumbprint)
+		}
+		return doIAMAction(t, server, params)
+	}
+
+	getProvider := func(t *testing.T, server *IAMApiServer, arn string) iamtypes.GetOpenIDConnectProviderResult {
+		t.Helper()
+		resp := doIAMAction(t, server, url.Values{
+			"Action":                   {"GetOpenIDConnectProvider"},
+			"OpenIDConnectProviderArn": {arn},
+		})
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GetOpenIDConnectProvider status = %d, body=%s", resp.StatusCode, readBody(t, resp))
+		}
+		var out iamtypes.GetOpenIDConnectProviderResponse
+		unmarshalXML(t, readBody(t, resp), &out)
+		return out.Result
+	}
+
+	requireCreated := func(t *testing.T, resp *http.Response, wantArn string) {
+		t.Helper()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("CreateOpenIDConnectProvider status = %d, body=%s", resp.StatusCode, readBody(t, resp))
+		}
+		var out iamtypes.CreateOpenIDConnectProviderResponse
+		unmarshalXML(t, readBody(t, resp), &out)
+		if out.Result.OpenIDConnectProviderArn != wantArn {
+			t.Fatalf("OpenIDConnectProviderArn = %q, want %q", out.Result.OpenIDConnectProviderArn, wantArn)
+		}
+	}
+
+	t.Run("explicit port rejected by default", func(t *testing.T) {
+		server := newIAMControllerTestServer(t)
+		requireIAMError(t, create(t, server, "https://spire-oidc.spire.svc:8443", true),
+			http.StatusBadRequest, "Sender", "InvalidInput", "Invalid Open ID Connect Provider URL.")
+	})
+
+	t.Run("http rejected by default", func(t *testing.T) {
+		server := newIAMControllerTestServer(t)
+		requireIAMError(t, create(t, server, "http://127.0.0.1:8080", true),
+			http.StatusBadRequest, "Sender", "InvalidInput",
+			"Invalid Open ID Connect Provider URL. The URL must begin with https://.")
+	})
+
+	t.Run("http still rejected with only private endpoints allowed", func(t *testing.T) {
+		server := newIAMControllerTestServerWith(t, WithOIDCAllowPrivateEndpoints())
+		requireIAMError(t, create(t, server, "http://127.0.0.1:8080", true),
+			http.StatusBadRequest, "Sender", "InvalidInput",
+			"Invalid Open ID Connect Provider URL. The URL must begin with https://.")
+	})
+
+	t.Run("explicit port accepted with private endpoints allowed", func(t *testing.T) {
+		server := newIAMControllerTestServerWith(t, WithOIDCAllowPrivateEndpoints())
+		requireCreated(t, create(t, server, "https://spire-oidc.spire.svc:8443", true),
+			"arn:aws:iam::000000000000:oidc-provider/spire-oidc.spire.svc:8443")
+
+		// The port survives into the stored Url, so it is part of what a
+		// token's iss claim must match.
+		got := getProvider(t, server, "arn:aws:iam::000000000000:oidc-provider/spire-oidc.spire.svc:8443")
+		if got.Url != "spire-oidc.spire.svc:8443" {
+			t.Errorf("stored Url = %q, want %q", got.Url, "spire-oidc.spire.svc:8443")
+		}
+		if len(got.ThumbprintList) != 1 || got.ThumbprintList[0] != thumbprint {
+			t.Errorf("ThumbprintList = %v, want [%s]", got.ThumbprintList, thumbprint)
+		}
+	})
+
+	t.Run("http provider accepted with insecure transport allowed", func(t *testing.T) {
+		server := newIAMControllerTestServerWith(t, WithOIDCAllowPrivateEndpoints(), WithOIDCAllowInsecureTransport())
+		const arn = "arn:aws:iam::000000000000:oidc-provider/http://127.0.0.1:8080"
+
+		// No ThumbprintList, and no auto-fetch attempt either: a plaintext
+		// provider presents no certificate, so an empty list is stored
+		// rather than the request failing.
+		requireCreated(t, create(t, server, "http://127.0.0.1:8080", false), arn)
+
+		got := getProvider(t, server, arn)
+		if got.Url != "http://127.0.0.1:8080" {
+			t.Errorf("stored Url = %q, want the scheme to be retained", got.Url)
+		}
+		if len(got.ThumbprintList) != 0 {
+			t.Errorf("ThumbprintList = %v, want empty for a plaintext provider", got.ThumbprintList)
+		}
+	})
+
+	t.Run("http and https providers for the same host coexist", func(t *testing.T) {
+		// The retained scheme is what keeps these two distinct resources:
+		// stored stripped, both would collide on one ARN and one storage key.
+		server := newIAMControllerTestServerWith(t, WithOIDCAllowPrivateEndpoints(), WithOIDCAllowInsecureTransport())
+		requireCreated(t, create(t, server, "http://idp.example", false),
+			"arn:aws:iam::000000000000:oidc-provider/http://idp.example")
+		requireCreated(t, create(t, server, "https://idp.example", true),
+			"arn:aws:iam::000000000000:oidc-provider/idp.example")
+	})
+}
+
+// TestIAMApiControllerAssumeRoleWithWebIdentityLoopbackIdP is the only test
+// that drives AssumeRoleWithWebIdentity all the way to a real verified
+// signature: with the two endpoint relaxations set, a plaintext OIDC
+// provider on loopback — the spire-oidc-discovery-provider-as-a-sidecar
+// shape — is reachable, so the discovery document and JWKS are really
+// fetched over the network and a real RS256 signature is really checked
+// against the published key. Every other AssumeRoleWithWebIdentity test
+// stops at the fetch, which the default posture refuses outright.
+func TestIAMApiControllerAssumeRoleWithWebIdentityLoopbackIdP(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("rsa.GenerateKey: %v", err)
+	}
+
+	var issuer string
+	idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/openid-configuration":
+			json.NewEncoder(w).Encode(map[string]any{
+				"issuer":   issuer,
+				"jwks_uri": issuer + "/keys",
+			})
+		case "/keys":
+			json.NewEncoder(w).Encode(map[string]any{"keys": []any{map[string]any{
+				"kty": "RSA",
+				"kid": "k1",
+				"n":   base64.RawURLEncoding.EncodeToString(key.N.Bytes()),
+				"e":   base64.RawURLEncoding.EncodeToString(big.NewInt(int64(key.E)).Bytes()),
+			}}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer idp.Close()
+	issuer = idp.URL // "http://127.0.0.1:<port>"
+
+	server := newIAMControllerTestServerWith(t, WithOIDCAllowPrivateEndpoints(), WithOIDCAllowInsecureTransport())
+	providerArn := createTestOIDCProviderForTrust(t, server, issuer, "versitygw")
+	createTestRoleForTrust(t, server, "spire-role",
+		`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Federated":"`+providerArn+`"},`+
+			`"Action":"sts:AssumeRoleWithWebIdentity","Condition":{"StringEquals":{"`+issuer+`:aud":"versitygw"}}}]}`)
+
+	signedToken := func(t *testing.T, signingKey *rsa.PrivateKey, subject string) string {
+		t.Helper()
+		token := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{
+			"iss": issuer,
+			"aud": "versitygw",
+			"sub": subject,
+			"iat": time.Now().Unix(),
+			"exp": time.Now().Add(time.Hour).Unix(),
+		})
+		token.Header["kid"] = "k1"
+		signed, err := token.SignedString(signingKey)
+		if err != nil {
+			t.Fatalf("sign token: %v", err)
+		}
+		return signed
+	}
+
+	assume := func(t *testing.T, token, sessionName string) *http.Response {
+		t.Helper()
+		return doSTSAction(t, server, url.Values{
+			"Action":           {"AssumeRoleWithWebIdentity"},
+			"RoleArn":          {"arn:aws:iam::000000000000:role/spire-role"},
+			"RoleSessionName":  {sessionName},
+			"WebIdentityToken": {token},
+		})
+	}
+
+	t.Run("correctly signed token is accepted", func(t *testing.T) {
+		resp := assume(t, signedToken(t, key, "spiffe://example.org/ns/default/sa/versitygw"), "spire-session")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("AssumeRoleWithWebIdentity status = %d, body=%s", resp.StatusCode, readBody(t, resp))
+		}
+		var out iamtypes.AssumeRoleWithWebIdentityResponse
+		unmarshalXML(t, readBody(t, resp), &out)
+		if out.Result.SubjectFromWebIdentityToken != "spiffe://example.org/ns/default/sa/versitygw" {
+			t.Errorf("SubjectFromWebIdentityToken = %q", out.Result.SubjectFromWebIdentityToken)
+		}
+		if out.Result.Provider != issuer {
+			t.Errorf("Provider = %q, want %q", out.Result.Provider, issuer)
+		}
+		if out.Result.Credentials.SessionToken == "" || out.Result.Credentials.AccessKeyId == "" {
+			t.Errorf("no session credentials returned: %+v", out.Result.Credentials)
+		}
+	})
+
+	t.Run("token signed by a different key is rejected", func(t *testing.T) {
+		// The relaxations reach the endpoint; they must not weaken what
+		// happens once the real JWKS is in hand.
+		forgedKey, err := rsa.GenerateKey(rand.Reader, 2048)
+		if err != nil {
+			t.Fatalf("rsa.GenerateKey: %v", err)
+		}
+		resp := assume(t, signedToken(t, forgedKey, "attacker"), "attacker-session")
+		requireSTSError(t, resp, http.StatusBadRequest, "Sender", "InvalidIdentityToken",
+			"The web identity token provided could not be validated. See the AssumeRoleWithWebIdentity documentation for requirements.")
+	})
+}
+
+// TestIAMApiControllerAssumeRoleWithWebIdentityDiscoveryURL exercises a
+// configured discovery URL: the token's issuer is a public URL that is never
+// contacted, while the discovery document and the JWKS it points to are
+// served from loopback. Only the discovery override makes that address
+// reachable — insecure transport is about schemes, not addresses — and the
+// document's own issuer must still equal the provider Url.
+func TestIAMApiControllerAssumeRoleWithWebIdentityDiscoveryURL(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("rsa.GenerateKey: %v", err)
+	}
+
+	const goodIssuer = "https://oidc.discovery.example"
+	const badIssuer = "https://oidc.mismatch.example"
+
+	var keysURI string
+	idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/good/.well-known/openid-configuration":
+			json.NewEncoder(w).Encode(map[string]any{"issuer": goodIssuer, "jwks_uri": keysURI})
+		case "/mismatch/.well-known/openid-configuration":
+			// Served for badIssuer, but naming its own private location.
+			json.NewEncoder(w).Encode(map[string]any{"issuer": r.Host, "jwks_uri": keysURI})
+		case "/keys":
+			json.NewEncoder(w).Encode(map[string]any{"keys": []any{map[string]any{
+				"kty": "RSA",
+				"kid": "k1",
+				"n":   base64.RawURLEncoding.EncodeToString(key.N.Bytes()),
+				"e":   base64.RawURLEncoding.EncodeToString(big.NewInt(int64(key.E)).Bytes()),
+			}}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer idp.Close()
+	keysURI = idp.URL + "/keys"
+
+	server := newIAMControllerTestServerWith(t,
+		WithOIDCAllowInsecureTransport(),
+		WithOIDCDiscoveryURLs([]string{
+			goodIssuer + "=" + idp.URL + "/good/.well-known/openid-configuration",
+			badIssuer + "=" + idp.URL + "/mismatch/.well-known/openid-configuration",
+		}))
+
+	for _, issuer := range []string{goodIssuer, badIssuer} {
+		providerArn := createTestOIDCProviderForTrust(t, server, issuer, "versitygw")
+		roleName := "role-for-" + iamutil.CanonicalOIDCProviderURL(issuer)
+		createTestRoleForTrust(t, server, roleName,
+			`{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Federated":"`+providerArn+`"},`+
+				`"Action":"sts:AssumeRoleWithWebIdentity"}]}`)
+	}
+
+	assume := func(t *testing.T, issuer, roleName string) *http.Response {
+		t.Helper()
+		token := jwt.NewWithClaims(jwt.SigningMethodRS256, jwt.MapClaims{
+			"iss": issuer,
+			"aud": "versitygw",
+			"sub": "spiffe://example.org/ns/default/sa/versitygw",
+			"iat": time.Now().Unix(),
+			"exp": time.Now().Add(time.Hour).Unix(),
+		})
+		token.Header["kid"] = "k1"
+		signed, err := token.SignedString(key)
+		if err != nil {
+			t.Fatalf("sign token: %v", err)
+		}
+		return doSTSAction(t, server, url.Values{
+			"Action":           {"AssumeRoleWithWebIdentity"},
+			"RoleArn":          {"arn:aws:iam::000000000000:role/" + roleName},
+			"RoleSessionName":  {"discovery-session"},
+			"WebIdentityToken": {signed},
+		})
+	}
+
+	t.Run("keys read over the private path", func(t *testing.T) {
+		resp := assume(t, goodIssuer, "role-for-oidc.discovery.example")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("AssumeRoleWithWebIdentity status = %d, body=%s", resp.StatusCode, readBody(t, resp))
+		}
+		var out iamtypes.AssumeRoleWithWebIdentityResponse
+		unmarshalXML(t, readBody(t, resp), &out)
+		if out.Result.Provider != goodIssuer {
+			t.Errorf("Provider = %q, want the public issuer %q", out.Result.Provider, goodIssuer)
+		}
+		if out.Result.Credentials.SessionToken == "" {
+			t.Errorf("no session credentials returned: %+v", out.Result.Credentials)
+		}
+	})
+
+	t.Run("discovery document naming another issuer is rejected", func(t *testing.T) {
+		resp := assume(t, badIssuer, "role-for-oidc.mismatch.example")
+		requireSTSError(t, resp, http.StatusBadRequest, "Sender", "InvalidIdentityToken",
+			"Couldn't retrieve verification key from your identity provider,  please reference AssumeRoleWithWebIdentity documentation for requirements")
+	})
+}
+
+// accessKeyImplicitUserNameActions are the four access-key actions that
+// accept an omitted UserName and infer it from the calling access key.
+var accessKeyImplicitUserNameActions = []string{"CreateAccessKey", "UpdateAccessKey", "DeleteAccessKey", "ListAccessKeys"}
+
+// accessKeyActionParams builds a request for action carrying every
+// parameter but UserName, so a test can exercise the omitted-UserName path
+// without each case repeating the action's other required parameters.
+func accessKeyActionParams(action string) url.Values {
+	params := url.Values{"Action": {action}}
+	switch action {
+	case "UpdateAccessKey":
+		params.Set("AccessKeyId", "AKIAIOSFODNN7EXAMPLE")
+		params.Set("Status", "Inactive")
+	case "DeleteAccessKey":
+		params.Set("AccessKeyId", "AKIAIOSFODNN7EXAMPLE")
+	}
+	return params
 }
 
 func newIAMControllerTestServer(t *testing.T) *IAMApiServer {

@@ -88,6 +88,18 @@ type Config struct {
 	// control over the admin endpoint with optionally separate TLS certs.
 	AdminPorts []string
 
+	// AdminPathPrefix mounts the admin API under a URL path prefix (e.g.
+	// "/admin"), on AdminPorts or, when those are empty, on the S3 endpoints.
+	// Must be "/" followed by a single segment of unreserved characters
+	// (letters, digits, '-', '.', '_', '~'), other than "." or "..". Leave
+	// empty to serve from the root path.
+	AdminPathPrefix string
+
+	// AdminOptions carries extra standalone-admin-server options from
+	// the embedding binary (e.g. additional admin routes). Only used
+	// when AdminPorts is non-empty.
+	AdminOptions []s3api.AdminOpt
+
 	// MaxConnections is the maximum number of concurrent TCP connections
 	// accepted by the S3 API server.
 	MaxConnections int
@@ -174,16 +186,18 @@ type Config struct {
 
 	// IAM Backends
 	//
-	// The gateway supports six external IAM backends. At most one may be
-	// active at a time. When the fields for more than one backend are
-	// populated, the first match in the following priority order wins:
+	// The gateway supports an externally supplied IAMService or the
+	// built-in external IAM backends. At most one may be active at a time.
+	// When the fields for more than one are populated, the first match in
+	// the following priority order wins:
 	//
-	//   1. StandaloneIAMEndpoint -- standalone IAM service
-	//   2. IAMDir          -- local directory
-	//   3. LDAPServerURL   -- LDAP
-	//   4. S3IAMEndpoint   -- S3-backed
-	//   5. VaultEndpointURL -- HashiCorp Vault
-	//   6. IpaHost         -- FreeIPA
+	//   IAMService            -- externally supplied auth.IAMService
+	//   StandaloneIAMEndpoint -- standalone IAM service
+	//   IAMDir                -- local directory
+	//   LDAPServerURL         -- LDAP
+	//   S3IAMEndpoint         -- S3-backed
+	//   VaultEndpointURL      -- HashiCorp Vault
+	//   IpaHost               -- FreeIPA
 	//
 	// Configuring an IAM backend is optional. When none of the trigger fields
 	// above are set, the gateway runs in single-account mode: only the root
@@ -191,7 +205,11 @@ type Config struct {
 	// API is unavailable.
 	//
 	// The IAMCache fields below apply to all backends except single-account
-	// mode.
+	// mode and IAMService.
+
+	// IAMService, when non-nil, is used directly as the gateway's IAM
+	// backend, bypassing all other IAM Backend fields below.
+	IAMService auth.IAMService
 
 	// IAMDir enables the local file-based IAM backend. Set to the directory
 	// path where account files are stored. Account data is plain text
@@ -371,14 +389,16 @@ type Config struct {
 	// are independent and can be enabled simultaneously in any combination.
 	// All are optional; omit or leave empty to disable that output.
 
-	// AccessLog is the file path for S3 request access logs in the AWS S3
+	// AccessLog is the file path or stream name (stdout, stderr, or - for
+	// stdout) for S3 request access logs in the AWS S3
 	// access log format. Use absolute paths; relative paths may break if the
 	// server changes its working directory. Empty disables file logging.
 	AccessLog string
 	// LogWebhookURL is an HTTP(S) URL that receives S3 access log entries as
 	// JSON-encoded POST requests. Can be set alongside AccessLog.
 	LogWebhookURL string
-	// AdminLogFile is the file path for admin API request logs.
+	// AdminLogFile is the file path or stream name (stdout, stderr, or - for
+	// stdout) for admin API request logs.
 	AdminLogFile string
 
 	// Metrics
@@ -482,7 +502,8 @@ type Config struct {
 	WebuiGateways []string
 	// WebuiAdminGateways overrides the admin gateway URLs provided to the
 	// WebUI. By default the gateway auto-detects URLs from AdminPorts, or
-	// reuses WebuiGateways when AdminPorts is empty.
+	// reuses WebuiGateways when AdminPorts is empty, appending
+	// AdminPathPrefix in both cases.
 	WebuiAdminGateways []string
 	// WebuiIAMGateways are the standalone IAM service (versitygw iam) URLs
 	// offered to the WebUI's optional IAM endpoint field. There is no
@@ -537,6 +558,13 @@ type Config struct {
 	// as request middleware.
 	S3Options []s3api.Option
 
+	// OnServicesReady runs after the operational services (access
+	// logger, metrics manager, event sender) are created and before
+	// the S3 server is built, so embedders can wire them into
+	// components constructed earlier (such as the RDMA control
+	// routes). A nil callback is skipped.
+	OnServicesReady func(OpsServices)
+
 	// Version, Build, and BuildTime are displayed in the startup banner.
 	// All three are optional; omit or leave empty to suppress the field.
 	Version   string
@@ -544,9 +572,81 @@ type Config struct {
 	BuildTime string
 }
 
+// OpsServices bundles the operational service instances handed to
+// the Config.OnServicesReady callback.
+type OpsServices struct {
+	Logger  s3log.AuditLogger
+	Metrics metrics.Manager
+	Events  s3event.S3EventSender
+}
+
 // TODO: remove gatewayRunning once package-level globals (bucket-name
 // validation, debug logging) are eliminated and concurrent calls are safe.
 var gatewayRunning atomic.Bool
+
+// IamOpts translates the Config's IAM backend trigger fields into
+// auth.Opts. Split out so embedders can build the same IAM service
+// the gateway itself would construct (e.g. to mount routes that
+// authenticate against it before the gateway starts).
+func (c *Config) IamOpts() *auth.Opts {
+	return &auth.Opts{
+		RootAccount: auth.Account{
+			Access: c.RootUserAccess,
+			Secret: c.RootUserSecret,
+			Role:   auth.RoleAdmin,
+		},
+		Dir:                         c.IAMDir,
+		LDAPServerURL:               c.LDAPServerURL,
+		LDAPBindDN:                  c.LDAPBindDN,
+		LDAPPassword:                c.LDAPPassword,
+		LDAPQueryBase:               c.LDAPQueryBase,
+		LDAPObjClasses:              c.LDAPObjClasses,
+		LDAPAccessAtr:               c.LDAPAccessAttr,
+		LDAPSecretAtr:               c.LDAPSecretAttr,
+		LDAPRoleAtr:                 c.LDAPRoleAttr,
+		LDAPUserIdAtr:               c.LDAPUserIDAttr,
+		LDAPGroupIdAtr:              c.LDAPGroupIDAttr,
+		LDAPProjectIdAtr:            c.LDAPProjectIDAttr,
+		LDAPTLSSkipVerify:           c.LDAPTLSSkipVerify,
+		VaultEndpointURL:            c.VaultEndpointURL,
+		VaultNamespace:              c.VaultNamespace,
+		VaultSecretStoragePath:      c.VaultSecretStoragePath,
+		VaultSecretStorageNamespace: c.VaultSecretStorageNamespace,
+		VaultAuthMethod:             c.VaultAuthMethod,
+		VaultAuthNamespace:          c.VaultAuthNamespace,
+		VaultMountPath:              c.VaultMountPath,
+		VaultRootToken:              c.VaultRootToken,
+		VaultRoleId:                 c.VaultRoleID,
+		VaultRoleSecret:             c.VaultRoleSecret,
+		VaultServerCert:             c.VaultServerCert,
+		VaultClientCert:             c.VaultClientCert,
+		VaultClientCertKey:          c.VaultClientCertKey,
+		S3Access:                    c.S3IAMAccess,
+		S3Secret:                    c.S3IAMSecret,
+		S3Region:                    c.S3IAMRegion,
+		S3Bucket:                    c.S3IAMBucket,
+		S3Endpoint:                  c.S3IAMEndpoint,
+		S3DisableSSlVerfiy:          c.S3IAMDisableSSLVerify,
+		CacheDisable:                c.IAMCacheDisable,
+		CacheTTL:                    c.IAMCacheTTL,
+		CachePrune:                  c.IAMCachePrune,
+		IpaHost:                     c.IpaHost,
+		IpaVaultName:                c.IpaVaultName,
+		IpaUser:                     c.IpaUser,
+		IpaPassword:                 c.IpaPassword,
+		IpaInsecure:                 c.IpaInsecure,
+		StandaloneIAMEndpoint:       c.StandaloneIAMEndpoint,
+		StandaloneIAMAccess:         c.StandaloneIAMAccess,
+		StandaloneIAMSecret:         c.StandaloneIAMSecret,
+		StandaloneClientCert:        c.StandaloneClientCert,
+		StandaloneClientCertKey:     c.StandaloneClientCertKey,
+		StandaloneServerCA:          c.StandaloneServerCA,
+		StandaloneDefaultUserID:     c.StandaloneDefaultUserID,
+		StandaloneDefaultGroupID:    c.StandaloneDefaultGroupID,
+		StandaloneDefaultProjectID:  c.StandaloneDefaultProjectID,
+		StandaloneRegion:            c.Region,
+	}
+}
 
 // RunVersityGW starts the VersityGW gateway with the supplied backend and
 // configuration. It blocks until ctx is cancelled, or an error occurs. All
@@ -567,6 +667,9 @@ func RunVersityGW(ctx context.Context, be backend.Backend, cfg *Config) error {
 
 	err := validateWebUIPathPrefix("WebuiPathPrefix", cfg.WebuiPathPrefix)
 	if err != nil {
+		return err
+	}
+	if err := validateAdminPathPrefix(cfg.AdminPathPrefix); err != nil {
 		return err
 	}
 
@@ -632,6 +735,10 @@ func RunVersityGW(ctx context.Context, be backend.Backend, cfg *Config) error {
 
 	if err := validateWebUIPathPrefix("WebuiS3Prefix", cfg.WebuiS3Prefix); err != nil {
 		return err
+	}
+	// The WebUI mount would shadow admin routes sharing its prefix.
+	if len(cfg.AdminPorts) == 0 && cfg.AdminPathPrefix != "" && strings.EqualFold(cfg.AdminPathPrefix, cfg.WebuiS3Prefix) {
+		return fmt.Errorf("AdminPathPrefix %q must differ from WebuiS3Prefix when the admin API is served on the S3 port", cfg.AdminPathPrefix)
 	}
 
 	// Pre-validate gateway URL lists once; both the WebuiS3Prefix block and the
@@ -707,6 +814,9 @@ func RunVersityGW(ctx context.Context, be backend.Backend, cfg *Config) error {
 	}
 	if len(cfg.AdminPorts) == 0 {
 		opts = append(opts, s3api.WithAdminServer())
+		if cfg.AdminPathPrefix != "" {
+			opts = append(opts, s3api.WithAdminServerPathPrefix(cfg.AdminPathPrefix))
+		}
 	}
 	if cfg.Quiet {
 		opts = append(opts, s3api.WithQuiet())
@@ -734,77 +844,26 @@ func RunVersityGW(ctx context.Context, be backend.Backend, cfg *Config) error {
 		debuglogger.SetIAMDebugEnabled()
 	}
 
-	storeOptions, err := iamStoreOptions(ctx, iamstore.ProtectorConfig{
-		KeyDirectory:      cfg.IAMEncryptionKeyDirectory,
-		ActiveKey:         cfg.IAMEncryptionActiveKey,
-		KMSProvider:       cfg.IAMEncryptionKMSProvider,
-		KMSKeyID:          cfg.IAMEncryptionKMSKeyID,
-		KMSTimeout:        cfg.IAMEncryptionKMSTimeout,
-		RequireEncryption: cfg.IAMEncryptionRequired,
-	}, cfg.IAMDir != "")
-	if err != nil {
-		return fmt.Errorf("configure iam encryption: %w", err)
-	}
+	iam := cfg.IAMService
+	if iam == nil {
+		storeOptions, err := iamStoreOptions(ctx, iamstore.ProtectorConfig{
+			KeyDirectory:      cfg.IAMEncryptionKeyDirectory,
+			ActiveKey:         cfg.IAMEncryptionActiveKey,
+			KMSProvider:       cfg.IAMEncryptionKMSProvider,
+			KMSKeyID:          cfg.IAMEncryptionKMSKeyID,
+			KMSTimeout:        cfg.IAMEncryptionKMSTimeout,
+			RequireEncryption: cfg.IAMEncryptionRequired,
+		}, cfg.IAMDir != "")
+		if err != nil {
+			return fmt.Errorf("configure iam encryption: %w", err)
+		}
 
-	iam, err := auth.New(&auth.Opts{
-		RootAccount: auth.Account{
-			Access: cfg.RootUserAccess,
-			Secret: cfg.RootUserSecret,
-			Role:   auth.RoleAdmin,
-		},
-		Dir:                         cfg.IAMDir,
-		StoreOptions:                storeOptions,
-		LDAPServerURL:               cfg.LDAPServerURL,
-		LDAPBindDN:                  cfg.LDAPBindDN,
-		LDAPPassword:                cfg.LDAPPassword,
-		LDAPQueryBase:               cfg.LDAPQueryBase,
-		LDAPObjClasses:              cfg.LDAPObjClasses,
-		LDAPAccessAtr:               cfg.LDAPAccessAttr,
-		LDAPSecretAtr:               cfg.LDAPSecretAttr,
-		LDAPRoleAtr:                 cfg.LDAPRoleAttr,
-		LDAPUserIdAtr:               cfg.LDAPUserIDAttr,
-		LDAPGroupIdAtr:              cfg.LDAPGroupIDAttr,
-		LDAPProjectIdAtr:            cfg.LDAPProjectIDAttr,
-		LDAPTLSSkipVerify:           cfg.LDAPTLSSkipVerify,
-		VaultEndpointURL:            cfg.VaultEndpointURL,
-		VaultNamespace:              cfg.VaultNamespace,
-		VaultSecretStoragePath:      cfg.VaultSecretStoragePath,
-		VaultSecretStorageNamespace: cfg.VaultSecretStorageNamespace,
-		VaultAuthMethod:             cfg.VaultAuthMethod,
-		VaultAuthNamespace:          cfg.VaultAuthNamespace,
-		VaultMountPath:              cfg.VaultMountPath,
-		VaultRootToken:              cfg.VaultRootToken,
-		VaultRoleId:                 cfg.VaultRoleID,
-		VaultRoleSecret:             cfg.VaultRoleSecret,
-		VaultServerCert:             cfg.VaultServerCert,
-		VaultClientCert:             cfg.VaultClientCert,
-		VaultClientCertKey:          cfg.VaultClientCertKey,
-		S3Access:                    cfg.S3IAMAccess,
-		S3Secret:                    cfg.S3IAMSecret,
-		S3Region:                    cfg.S3IAMRegion,
-		S3Bucket:                    cfg.S3IAMBucket,
-		S3Endpoint:                  cfg.S3IAMEndpoint,
-		S3DisableSSlVerfiy:          cfg.S3IAMDisableSSLVerify,
-		CacheDisable:                cfg.IAMCacheDisable,
-		CacheTTL:                    cfg.IAMCacheTTL,
-		CachePrune:                  cfg.IAMCachePrune,
-		IpaHost:                     cfg.IpaHost,
-		IpaVaultName:                cfg.IpaVaultName,
-		IpaUser:                     cfg.IpaUser,
-		IpaPassword:                 cfg.IpaPassword,
-		IpaInsecure:                 cfg.IpaInsecure,
-		StandaloneIAMEndpoint:       cfg.StandaloneIAMEndpoint,
-		StandaloneIAMAccess:         cfg.StandaloneIAMAccess,
-		StandaloneIAMSecret:         cfg.StandaloneIAMSecret,
-		StandaloneClientCert:        cfg.StandaloneClientCert,
-		StandaloneClientCertKey:     cfg.StandaloneClientCertKey,
-		StandaloneServerCA:          cfg.StandaloneServerCA,
-		StandaloneDefaultUserID:     cfg.StandaloneDefaultUserID,
-		StandaloneDefaultGroupID:    cfg.StandaloneDefaultGroupID,
-		StandaloneDefaultProjectID:  cfg.StandaloneDefaultProjectID,
-	})
-	if err != nil {
-		return fmt.Errorf("setup iam: %w", err)
+		opts := cfg.IamOpts()
+		opts.StoreOptions = storeOptions
+		iam, err = auth.New(opts)
+		if err != nil {
+			return fmt.Errorf("setup iam: %w", err)
+		}
 	}
 
 	loggers, err := s3log.InitLogger(&s3log.LogConfig{
@@ -816,7 +875,16 @@ func RunVersityGW(ctx context.Context, be backend.Backend, cfg *Config) error {
 		return fmt.Errorf("setup logger: %w", err)
 	}
 
-	metricsManager, err := metrics.NewManager(ctx, metrics.Config{
+	// The metrics manager must outlive the gateway context: RC
+	// teardown publications drain during backend shutdown, after
+	// this context is cancelled. A manager bound to ctx would
+	// silently discard those final datapoints, so it runs on its
+	// own context and closes with the other sinks below.
+	metricsCtx, metricsStop := context.WithCancel(context.Background())
+	// The cancel runs when this function returns - after the
+	// shutdown sequence below finishes draining every sink.
+	defer metricsStop()
+	metricsManager, err := metrics.NewManager(metricsCtx, metrics.Config{
 		ServiceName:      cfg.MetricsService,
 		StatsdServers:    cfg.StatsdServers,
 		DogStatsdServers: cfg.DogstatsServers,
@@ -876,6 +944,9 @@ func RunVersityGW(ctx context.Context, be backend.Backend, cfg *Config) error {
 			}
 			sortGatewayURLs(s3WebAdminGateways)
 		}
+		if len(validatedWebuiAdminGateways) == 0 {
+			s3WebAdminGateways = appendPathPrefix(s3WebAdminGateways, cfg.AdminPathPrefix)
+		}
 
 		opts = append(opts, s3api.WithWebUI(cfg.WebuiS3Prefix, &webui.ServerConfig{
 			Gateways:      s3WebGateways,
@@ -883,6 +954,14 @@ func RunVersityGW(ctx context.Context, be backend.Backend, cfg *Config) error {
 			IAMGateways:   validatedWebuiIAMGateways,
 			Region:        cfg.Region,
 		}))
+	}
+
+	if cfg.OnServicesReady != nil {
+		cfg.OnServicesReady(OpsServices{
+			Logger:  loggers.S3Logger,
+			Metrics: metricsManager,
+			Events:  evSender,
+		})
 	}
 
 	srv, err := s3api.New(be, middlewares.RootUserConfig{
@@ -910,6 +989,7 @@ func RunVersityGW(ctx context.Context, be backend.Backend, cfg *Config) error {
 		admOpts := []s3api.AdminOpt{
 			s3api.WithAdminConcurrencyLimiter(cfg.AdminMaxConnections, cfg.AdminMaxRequests),
 		}
+		admOpts = append(admOpts, cfg.AdminOptions...)
 
 		if corsAllowOrigin != "" {
 			admOpts = append(admOpts, s3api.WithAdminCORSAllowOrigin(corsAllowOrigin))
@@ -936,6 +1016,9 @@ func RunVersityGW(ctx context.Context, be backend.Backend, cfg *Config) error {
 		}
 		if cfg.SocketPerm != "" {
 			admOpts = append(admOpts, s3api.WithAdminSocketPerm(parsedSocketPerm))
+		}
+		if cfg.AdminPathPrefix != "" {
+			admOpts = append(admOpts, s3api.WithAdminPathPrefix(cfg.AdminPathPrefix))
 		}
 
 		admSrv = s3api.NewAdminServer(be, middlewares.RootUserConfig{Access: cfg.RootUserAccess, Secret: cfg.RootUserSecret}, cfg.Region, iam, loggers.AdminLogger, srv.Router.Ctrl, admOpts...)
@@ -1018,6 +1101,9 @@ func RunVersityGW(ctx context.Context, be backend.Backend, cfg *Config) error {
 				adminGateways = append(adminGateways, urls...)
 			}
 			sortGatewayURLs(adminGateways)
+		}
+		if len(validatedWebuiAdminGateways) == 0 {
+			adminGateways = appendPathPrefix(adminGateways, cfg.AdminPathPrefix)
 		}
 
 		if cfg.Quiet {
@@ -1270,6 +1356,13 @@ Loop:
 	}
 
 	if metricsManager != nil {
+		// Cancel the metrics context first: the forwarder exits
+		// through it, draining the buffered datapoints, and
+		// Close then only waits for the forwarder and closes the
+		// publishers. The channel itself never closes, so late
+		// producers (a handler outliving the HTTP shutdown
+		// timeout) drop their datapoint instead of panicking.
+		metricsStop()
 		metricsManager.Close()
 	}
 
@@ -1405,7 +1498,7 @@ func (cfg Config) printBanner() {
 		centerText(""),
 	}
 
-	if len(allAdmInterfaces) > 0 {
+	if len(cfg.AdminPorts) > 0 || cfg.AdminPathPrefix != "" {
 		lines = append(lines, leftText("S3 service listening on:"))
 	} else {
 		lines = append(lines, leftText("Admin/S3 service listening on:"))
@@ -1415,7 +1508,7 @@ func (cfg Config) printBanner() {
 		lines = append(lines, leftText("  "+u))
 	}
 
-	if len(allAdmInterfaces) > 0 {
+	if len(cfg.AdminPorts) > 0 {
 		lines = append(lines, centerText(""), leftText("Admin service listening on:"))
 		for _, addrPort := range allAdmInterfaces {
 			if netutil.IsUnixSocketPath(addrPort) {
@@ -1430,6 +1523,14 @@ func (cfg Config) printBanner() {
 			u := fmt.Sprintf("http://%s", hostPort)
 			if admSSL {
 				u = fmt.Sprintf("https://%s", hostPort)
+			}
+			lines = append(lines, leftText("  "+u+cfg.AdminPathPrefix))
+		}
+	} else if cfg.AdminPathPrefix != "" {
+		lines = append(lines, centerText(""), leftText("Admin service listening on:"))
+		for _, u := range urls {
+			if !strings.HasPrefix(u, "unix:") {
+				u += cfg.AdminPathPrefix
 			}
 			lines = append(lines, leftText("  "+u))
 		}
@@ -1741,6 +1842,39 @@ func validateWebUIPathPrefix(option, prefix string) error {
 		return fmt.Errorf("invalid %v %q: backslashes are not allowed", option, prefix)
 	}
 	return nil
+}
+
+// validateAdminPathPrefix accepts only unreserved characters, since SigV4
+// clients escape anything else in the signed path.
+func validateAdminPathPrefix(prefix string) error {
+	if prefix == "" {
+		return nil
+	}
+	seg, ok := strings.CutPrefix(prefix, "/")
+	valid := ok && seg != "" && seg != "." && seg != ".."
+	for _, c := range seg {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.ContainsRune("-._~", c)) {
+			valid = false
+			break
+		}
+	}
+	if !valid {
+		return fmt.Errorf("invalid AdminPathPrefix %q: must be '/' followed by a single segment of letters, digits, '-', '.', '_' or '~', other than '.' or '..' (example: '/admin')", prefix)
+	}
+	return nil
+}
+
+// appendPathPrefix returns urls with prefix appended to each, leaving urls
+// unmodified.
+func appendPathPrefix(urls []string, prefix string) []string {
+	if prefix == "" {
+		return urls
+	}
+	out := make([]string, 0, len(urls))
+	for _, u := range urls {
+		out = append(out, strings.TrimRight(u, "/")+prefix)
+	}
+	return out
 }
 
 func sortGatewayURLs(urls []string) {

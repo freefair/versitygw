@@ -16,15 +16,17 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
-	"math"
 	"net/http"
 	_ "net/http/pprof"
 	"os"
-	"strings"
+	"sync"
 
+	"github.com/gofiber/fiber/v3"
 	"github.com/urfave/cli/v2"
+	"github.com/versity/versitygw/auth"
 	"github.com/versity/versitygw/backend"
 	"github.com/versity/versitygw/cmd/internal/gwcli"
 	"github.com/versity/versitygw/cubackend"
@@ -33,8 +35,15 @@ import (
 	"github.com/versity/versitygw/embedgw"
 	"github.com/versity/versitygw/internal/iamstore"
 	"github.com/versity/versitygw/internal/netutil"
+	"github.com/versity/versitygw/internal/rdmamode"
+	"github.com/versity/versitygw/metrics"
 	"github.com/versity/versitygw/rdma"
+	"github.com/versity/versitygw/rdma/rcroutes"
+	"github.com/versity/versitygw/rdma/rcserver"
 	"github.com/versity/versitygw/s3api"
+	"github.com/versity/versitygw/s3api/middlewares"
+	"github.com/versity/versitygw/s3api/utils"
+	"github.com/versity/versitygw/s3err"
 )
 
 var (
@@ -45,6 +54,7 @@ var (
 	adminMaxConnections, adminMaxRequests  int
 	corsAllowOrigin                        string
 	admCertFile, admKeyFile                string
+	adminPathPrefix                        string
 	certFile, keyFile                      string
 	kafkaURL, kafkaTopic, kafkaKey         string
 	natsURL, natsTopic                     string
@@ -106,6 +116,8 @@ var (
 	mpMaxParts                             int
 	socketPerm                             string
 	rdmaIP                                 string
+	rcGidHint                              string
+	rdmaRCEnable                           bool
 	rdmaPort                               uint
 	poolBufSize                            int
 	poolBufCount                           int
@@ -114,6 +126,15 @@ var (
 	rdmaCQDepth                            uint
 	rdmaRetryCount                         uint
 	rdmaTunablesSet                        bool
+	rcMaxSessions                          uint64
+	rcMaxUserSessions                      uint64
+	rcMaxStagingBytes                      uint64
+	rcMaxUserStagingBytes                  uint64
+	rcMaxQPs                               uint64
+	rcMaxUserQPs                           uint64
+	rcMaxReadySlots                        uint64
+	rcPrepTimeoutMs                        uint64
+	rcExecTimeoutMs                        uint64
 )
 
 var (
@@ -124,6 +145,39 @@ var (
 	// BuildTime is the date/time of build (set within Makefile)
 	BuildTime = "none"
 )
+
+type standaloneIAMExtensions interface {
+	auth.SigningKeyProvider
+	auth.PolicyEvaluator
+	auth.FixedBucketOwner
+	auth.PrincipalResolver
+}
+
+type shutdownOnceService struct {
+	auth.IAMService
+	once sync.Once
+	err  error
+}
+
+func (s *shutdownOnceService) Shutdown() error {
+	s.once.Do(func() {
+		s.err = s.IAMService.Shutdown()
+	})
+	return s.err
+}
+
+type shutdownOnceStandaloneService struct {
+	*shutdownOnceService
+	standaloneIAMExtensions
+}
+
+func wrapIAMShutdownOnce(iam auth.IAMService) auth.IAMService {
+	wrapped := &shutdownOnceService{IAMService: iam}
+	if standalone, ok := iam.(standaloneIAMExtensions); ok {
+		return &shutdownOnceStandaloneService{wrapped, standalone}
+	}
+	return wrapped
+}
 
 // gatewayCommands are the subcommands that call gwcli.RunGateway (and
 // therefore need --rdma-ip); admin, utils, help, and version do not.
@@ -204,11 +258,16 @@ documentation can be found in the GitHub wiki.`,
 				ctx.IsSet("rdma-cq-depth") ||
 				ctx.IsSet("rdma-retry-count")
 
-			// Only commands that actually start a gateway need --rdma-ip; admin,
-			// utils, help, and version subcommands print output and exit without
-			// ever calling runGateway.
-			if gatewayCommands[ctx.Args().First()] && strings.TrimSpace(rdmaIP) == "" {
-				return fmt.Errorf("rdma-ip is required")
+			// Only commands that actually start a gateway need an
+			// RDMA path; admin, utils, help, and version
+			// subcommands print output and exit without ever
+			// calling runGateway. Either the cuObject v1 address
+			// or the RC v2 flag enables one.
+			if gatewayCommands[ctx.Args().First()] {
+				v1On, v2On := rdmamode.Mode(rdmaIP, rdmaRCEnable)
+				if !v1On && !v2On {
+					return fmt.Errorf("either --rdma-ip or --rdma-rc-enable is required")
+				}
 			}
 			return nil
 		},
@@ -404,6 +463,12 @@ func initFlags() []cli.Flag {
 			EnvVars:     []string{"VGW_ADMIN_CERT_KEY"},
 			Destination: &admKeyFile,
 		},
+		&cli.StringFlag{
+			Name:        "admin-path-prefix",
+			Usage:       "mount the admin API under a path prefix (e.g. '/admin'), on --admin-port or, when that is unset, on the S3 port; must be '/' followed by a single segment of letters, digits, '-', '.', '_' or '~'",
+			EnvVars:     []string{"VGW_ADMIN_PATH_PREFIX"},
+			Destination: &adminPathPrefix,
+		},
 		&cli.BoolFlag{
 			Name:        "debug",
 			Usage:       "enable debug output",
@@ -446,13 +511,13 @@ func initFlags() []cli.Flag {
 		},
 		&cli.StringFlag{
 			Name:        "access-log",
-			Usage:       "enable server access logging to specified file",
+			Usage:       "enable server access logging to specified file, stdout, stderr, or - for stdout",
 			EnvVars:     []string{"LOGFILE", "VGW_ACCESS_LOG"},
 			Destination: &accessLog,
 		},
 		&cli.StringFlag{
 			Name:        "admin-access-log",
-			Usage:       "enable admin server access logging to specified file",
+			Usage:       "enable admin server access logging to specified file, stdout, stderr, or - for stdout",
 			EnvVars:     []string{"LOGFILE", "VGW_ADMIN_ACCESS_LOG"},
 			Destination: &adminLogFile,
 		},
@@ -842,6 +907,81 @@ func initFlags() []cli.Flag {
 			EnvVars:     []string{"VGW_RDMA_IP"},
 			Destination: &rdmaIP,
 		},
+		&cli.StringFlag{
+			Name:        "rc-gid-hint",
+			Usage:       "dotted GID prefix selecting the verbs device for the hipobj-rc-v2 RC data plane (default: first device)",
+			EnvVars:     []string{"VGW_RC_GID_HINT"},
+			Destination: &rcGidHint,
+		},
+		&cli.BoolFlag{
+			Name:        "rdma-rc-enable",
+			Usage:       "enable the hipobj-rc-v2 RC control routes and data plane (independent of --rdma-ip)",
+			EnvVars:     []string{"VGW_RDMA_RC_ENABLE"},
+			Destination: &rdmaRCEnable,
+		},
+		&cli.Uint64Flag{
+			Name:        "rdma-rc-max-sessions",
+			Usage:       "maximum concurrent hipobj-rc-v2 sessions (default 1024)",
+			EnvVars:     []string{"VGW_RDMA_RC_MAX_SESSIONS"},
+			Value:       1024,
+			Destination: &rcMaxSessions,
+		},
+		&cli.Uint64Flag{
+			Name:        "rdma-rc-max-user-sessions",
+			Usage:       "per-principal session limit for the hipobj-rc-v2 data plane (default 64)",
+			EnvVars:     []string{"VGW_RDMA_RC_MAX_USER_SESSIONS"},
+			Value:       64,
+			Destination: &rcMaxUserSessions,
+		},
+		&cli.Uint64Flag{
+			Name:        "rdma-rc-max-staging-bytes",
+			Usage:       "total staging buffer budget for hipobj-rc-v2 sessions in bytes (default 4294967296)",
+			EnvVars:     []string{"VGW_RDMA_RC_MAX_STAGING_BYTES"},
+			Value:       4 << 30,
+			Destination: &rcMaxStagingBytes,
+		},
+		&cli.Uint64Flag{
+			Name:        "rdma-rc-max-user-staging-bytes",
+			Usage:       "per-principal staging buffer budget for the hipobj-rc-v2 data plane in bytes (default 1073741824)",
+			EnvVars:     []string{"VGW_RDMA_RC_MAX_USER_STAGING_BYTES"},
+			Value:       1 << 30,
+			Destination: &rcMaxUserStagingBytes,
+		},
+		&cli.Uint64Flag{
+			Name:        "rdma-rc-max-qps",
+			Usage:       "maximum queue pairs for the hipobj-rc-v2 data plane (default 1024)",
+			EnvVars:     []string{"VGW_RDMA_RC_MAX_QPS"},
+			Value:       1024,
+			Destination: &rcMaxQPs,
+		},
+		&cli.Uint64Flag{
+			Name:        "rdma-rc-max-user-qps",
+			Usage:       "per-principal queue pair limit for the hipobj-rc-v2 data plane (default 16)",
+			EnvVars:     []string{"VGW_RDMA_RC_MAX_USER_QPS"},
+			Value:       16,
+			Destination: &rcMaxUserQPs,
+		},
+		&cli.Uint64Flag{
+			Name:        "rdma-rc-max-ready-slots",
+			Usage:       "concurrent READY transfers admitted by the hipobj-rc-v2 data plane (default 64)",
+			EnvVars:     []string{"VGW_RDMA_RC_MAX_READY_SLOTS"},
+			Value:       64,
+			Destination: &rcMaxReadySlots,
+		},
+		&cli.Uint64Flag{
+			Name:        "rdma-rc-prep-timeout-ms",
+			Usage:       "milliseconds a hipobj-rc-v2 session may wait for READY after PREPARE (default 100000)",
+			EnvVars:     []string{"VGW_RDMA_RC_PREP_TIMEOUT_MS"},
+			Value:       100000,
+			Destination: &rcPrepTimeoutMs,
+		},
+		&cli.Uint64Flag{
+			Name:        "rdma-rc-exec-timeout-ms",
+			Usage:       "milliseconds a hipobj-rc-v2 READY transfer may run (default 30000)",
+			EnvVars:     []string{"VGW_RDMA_RC_EXEC_TIMEOUT_MS"},
+			Value:       30000,
+			Destination: &rcExecTimeoutMs,
+		},
 		&cli.UintFlag{
 			Name:        "rdma-port",
 			Usage:       "port for RDMA listener",
@@ -914,6 +1054,15 @@ func debugLogLevel() debuglogger.Level {
 }
 
 func runGateway(ctx context.Context, be backend.Backend) error {
+	// The gateway command owns the input backend from here on:
+	// every failure path below must close the whole chain it
+	// has built so far, exactly once. The closure reads be at
+	// run time, so the rollback covers the v1 chain and the RC
+	// wrapper once those layers are added; the once guard keeps
+	// the shared close with the RunVersityGW lifecycle single.
+	be = rdmamode.WrapShutdownOnce(be)
+	defer func() { be.Shutdown() }()
+
 	if pprof != "" {
 		// Listen on the specified address for pprof debug endpoints.
 		// Point a browser to http://<host:port>/debug/pprof/
@@ -928,27 +1077,46 @@ func runGateway(ctx context.Context, be backend.Backend) error {
 	if gwcli.CopyObjectThreshold < 1 {
 		return fmt.Errorf("copy-object-threshold must be positive")
 	}
-	if rdmaPort > 65535 {
-		return fmt.Errorf("rdma-port %d is out of range (0-65535)", rdmaPort)
+	v1On, v2On := rdmamode.Mode(rdmaIP, rdmaRCEnable)
+	if v1On {
+		// v1-only settings are irrelevant when the cuObject
+		// backend is not running; stale environment values must
+		// not block v2-only startup.
+		v1s := rdmamode.V1Settings{
+			Port:        rdmaPort,
+			RetryCount:  rdmaRetryCount,
+			PoolBufSize: poolBufSize,
+			PoolBufCnt:  poolBufCount,
+			TunablesSet: rdmaTunablesSet,
+			NumDCIs:     rdmaNumDCIs,
+			CQDepth:     rdmaCQDepth,
+		}
+		if msg := rdmamode.V1ValidationError(v1s); msg != "" {
+			return errors.New(msg)
+		}
 	}
-	if rdmaRetryCount > 7 {
-		return fmt.Errorf("rdma-retry-count %d is out of range (0-7)", rdmaRetryCount)
-	}
-	if poolBufSize <= 0 {
-		return fmt.Errorf("pool-buf-size %d must be positive", poolBufSize)
-	}
-	if poolBufCount <= 0 {
-		return fmt.Errorf("pool-buf-count %d must be positive", poolBufCount)
-	}
-	if rdmaTunablesSet && rdmaNumDCIs <= 0 {
-		return fmt.Errorf("rdma-num-dcis %d must be positive", rdmaNumDCIs)
-	}
-	if rdmaTunablesSet && rdmaCQDepth > math.MaxUint32 {
-		return fmt.Errorf("rdma-cq-depth %d exceeds maximum %d", rdmaCQDepth, uint32(math.MaxUint32))
+	if v2On {
+		// RC-only settings are irrelevant when the hipobj-rc-v2
+		// data plane is not running; stale environment values
+		// must not block v1-only or plain-S3 startup.
+		v2s := rdmamode.V2Settings{
+			MaxSessions:         rcMaxSessions,
+			MaxUserSessions:     rcMaxUserSessions,
+			MaxStagingBytes:     rcMaxStagingBytes,
+			MaxUserStagingBytes: rcMaxUserStagingBytes,
+			MaxQPs:              rcMaxQPs,
+			MaxUserQPs:          rcMaxUserQPs,
+			MaxReadySlots:       rcMaxReadySlots,
+			TPrepMs:             rcPrepTimeoutMs,
+			TExecMs:             rcExecTimeoutMs,
+		}
+		if msg := rdmamode.V2ValidationError(v2s); msg != "" {
+			return errors.New(msg)
+		}
 	}
 
 	var s3Opts []s3api.Option
-	if rdmaIP != "" {
+	if v1On {
 		rdma.ConfigureTelemetry(debug)
 
 		var tunables *rdma.RDMATunables
@@ -971,12 +1139,16 @@ func runGateway(ctx context.Context, be backend.Backend) error {
 		if err != nil {
 			return err
 		}
-		be = cuserverBackend
+		// The v1 layer has no idempotent Shutdown of its own; put
+		// the once owner around the completed chain so the
+		// rollback closure and the RunVersityGW lifecycle both
+		// stop at the same single close.
+		be = rdmamode.WrapShutdownOnce(cuserverBackend)
 
 		s3Opts = append(s3Opts, s3api.WithMiddleware("/", cumiddleware.CuObjMiddleware))
 	}
 
-	return embedgw.RunVersityGW(ctx, be, &embedgw.Config{
+	cfg := &embedgw.Config{
 		RootUserAccess:              gwcli.RootUserAccess,
 		RootUserSecret:              gwcli.RootUserSecret,
 		Region:                      region,
@@ -991,6 +1163,7 @@ func runGateway(ctx context.Context, be backend.Backend) error {
 		KeyFile:                     keyFile,
 		AdminCertFile:               admCertFile,
 		AdminKeyFile:                admKeyFile,
+		AdminPathPrefix:             adminPathPrefix,
 		CORSAllowOrigin:             corsAllowOrigin,
 		LogLevel:                    debugLogLevel(),
 		IAMDebug:                    iamDebug,
@@ -1078,9 +1251,141 @@ func runGateway(ctx context.Context, be backend.Backend) error {
 		WebsiteKeyFile:              websiteKeyFile,
 		WebsiteNoTLS:                websiteNoTLS,
 		SigHup:                      gwcli.SigHup,
-		S3Options:                   s3Opts,
 		Version:                     Version,
 		Build:                       Build,
 		BuildTime:                   BuildTime,
-	})
+	}
+
+	if v2On {
+		// RC data plane: build the IAM service the gateway will
+		// use so the control routes authenticate against the
+		// same account store, then start the session server and
+		// mount the hipobj-rc-v2 routes on the S3 port. Enabled
+		// by --rdma-rc-enable independently of the cuObject
+		// --rdma-ip flag.
+		iamSvc, err := auth.New(cfg.IamOpts())
+		if err != nil {
+			return fmt.Errorf("setup iam for rdma routes: %w", err)
+		}
+		iamSvc = wrapIAMShutdownOnce(iamSvc)
+		cfg.IAMService = iamSvc
+		// RunVersityGW may shut IAM down before returning. This defer
+		// also covers errors before and during gateway startup.
+		defer func() {
+			_ = iamSvc.Shutdown()
+		}()
+
+		rcSvc, err := rcserver.Init(rcserver.DeviceOpts{
+			GidHint:             rcGidHint,
+			Port:                1,
+			MaxSessions:         uint32(rcMaxSessions),
+			MaxUserSessions:     uint32(rcMaxUserSessions),
+			MaxStagingBytes:     rcMaxStagingBytes,
+			MaxUserStagingBytes: rcMaxUserStagingBytes,
+			MaxQPs:              uint32(rcMaxQPs),
+			MaxUserQPs:          uint32(rcMaxUserQPs),
+			MaxReadySlots:       uint32(rcMaxReadySlots),
+			TPrepMs:             rcPrepTimeoutMs,
+			TExecMs:             rcExecTimeoutMs,
+			Debug:               debug,
+		})
+		if err != nil {
+			return err
+		}
+		// Close the RC service before the backend chain so the
+		// control routes drain first; the wrapper also gives the
+		// rollback closure and the RunVersityGW lifecycle a
+		// single, ordered owner of both steps.
+		be = rdmamode.WrapBackendShutdownAfterRC(be, rcSvc)
+		rcVerify := middlewares.VerifyV4Signature(
+			middlewares.RootUserConfig{
+				Access: gwcli.RootUserAccess,
+				Secret: gwcli.RootUserSecret,
+			}, iamSvc, region, false, true, false)
+		// Fiber only runs the next handler in the chain when the
+		// previous one calls ctx.Next; VerifyV4Signature returns
+		// nil on success without doing so. Wrap it so a verified
+		// request reaches the route handler, while errors end the
+		// chain as usual.
+		rcH := rcroutes.New(rcSvc, be, iamSvc, readonly, disableACLs, int(rcMaxSessions))
+		// The RC shutdown wrapper drains queued operational
+		// publications before the sinks close; the drain hook is
+		// the route handler, which is built only now (it needs
+		// the wrapped backend).
+		if w, ok := be.(*rdmamode.BackendShutdownAfterRC); ok {
+			w.SetOpsDrainer(rcH)
+		}
+		rcAuth := func(ctx fiber.Ctx) error {
+			// The RC routes run before the default-values
+			// middleware sets the request locals; the access
+			// logger and event schema read the region from
+			// there, so set it for every verified request.
+			utils.ContextKeyRegion.Set(ctx, region)
+			// Verification runs outside the admission barrier:
+			// signature checks can block on IAM lookups that
+			// carry no cancellation, and holding the barrier
+			// across them would let one stalled lookup defer
+			// RC shutdown indefinitely. The handlers enforce
+			// admission themselves; a failure publication
+			// produced here checks the drain state before
+			// dispatching, so it cannot outlive the sinks.
+			if err := rcVerify(ctx); err != nil {
+				rcH.PublishAuthFailure(ctx, err)
+				return rcroutes.WriteRouteError(ctx, err)
+			}
+			return ctx.Next()
+		}
+		// The gateway builds the access logger, metrics manager,
+		// and event sender inside RunVersityGW; hand them to the
+		// RC routes as soon as they exist so finished transfers
+		// publish into them.
+		cfg.OnServicesReady = func(s embedgw.OpsServices) {
+			rcH.SetOpsServices(rcroutes.OpsServices{
+				Logger:  s.Logger,
+				Metrics: s.Metrics,
+				Events:  s.Events,
+			})
+		}
+		cfg.S3Options = append(s3Opts,
+			s3api.WithRoute("POST", "/.hipobj-rc/prepare", rcAuth, rcH.Prepare),
+			s3api.WithRoute("POST", "/.hipobj-rc/ready", rcAuth, rcH.Ready),
+			s3api.WithRoute("POST", "/.hipobj-rc/cancel", rcAuth, rcH.Cancel),
+		)
+		// The RC session snapshot rides the standalone admin server
+		// (started when --admin-port is given) behind the same
+		// signature verification and admin role check as the other
+		// admin endpoints.
+		rcAdminAuth := func(ctx fiber.Ctx) error {
+			if err := rcVerify(ctx); err != nil {
+				return err
+			}
+			if err := middlewares.IsAdmin(metrics.ActionAdminListBuckets)(ctx); err != nil {
+				return err
+			}
+			return nil
+		}
+		// Admin routes answer with the same XML error surface as the
+		// built-in admin endpoints; the default fiber error handler
+		// would turn auth failures into a bare 500.
+		rcAdminRoute := func(ctx fiber.Ctx) error {
+			err := rcAdminAuth(ctx)
+			if err == nil {
+				err = rcH.AdminSnapshot(ctx)
+			}
+			if serr, ok := err.(s3err.S3Error); ok {
+				requestID, hostID := utils.EnsureRequestIDs(ctx)
+				return ctx.Status(serr.StatusCode()).Send(
+					serr.XMLBody(requestID, hostID))
+			}
+			return err
+		}
+		cfg.AdminOptions = append(cfg.AdminOptions,
+			s3api.WithAdminRoute("GET", "/rc-sessions", rcAdminRoute, rcH.AdminSnapshot),
+		)
+	} else {
+		cfg.S3Options = s3Opts
+	}
+
+	runErr := embedgw.RunVersityGW(ctx, be, cfg)
+	return runErr
 }

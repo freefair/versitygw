@@ -19,6 +19,7 @@ The Helm chart carries all three features: object encryption, IAM store encrypti
 
 ## Documentation
 
+- [Upstream integration decisions](docs/adr-001-upstream-sync.md)
 - [Lifecycle and Encryption inventory](docs/impl/s3-lifecycle-encryption-inventory.md)
 - [Lifecycle implementation plan](docs/impl/s3-lifecycle.md)
 - [Encryption implementation plan](docs/impl/s3-encryption.md)

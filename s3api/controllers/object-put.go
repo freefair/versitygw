@@ -27,6 +27,7 @@ import (
 	"github.com/gofiber/fiber/v3"
 	"github.com/versity/versitygw/auth"
 	"github.com/versity/versitygw/debuglogger"
+	"github.com/versity/versitygw/s3api/middlewares"
 	"github.com/versity/versitygw/s3api/utils"
 	"github.com/versity/versitygw/s3err"
 	"github.com/versity/versitygw/s3event"
@@ -41,6 +42,14 @@ func (c S3ApiController) PutObjectTagging(ctx fiber.Ctx) (*Response, error) {
 	isRoot := utils.ContextKeyIsRoot.Get(ctx).(bool)
 	IsBucketPublic := utils.ContextKeyPublicBucket.IsSet(ctx)
 	parsedAcl := utils.ContextKeyParsedAcl.Get(ctx).(auth.ACL)
+
+	if err := utils.ValidateVersionId(ctx); err != nil {
+		return &Response{
+			MetaOpts: &MetaOptions{
+				BucketOwner: parsedAcl.Owner,
+			},
+		}, err
+	}
 
 	action := auth.PutObjectTaggingAction
 	if versionId != "" {
@@ -95,6 +104,14 @@ func (c S3ApiController) PutObjectRetention(ctx fiber.Ctx) (*Response, error) {
 	isRoot := utils.ContextKeyIsRoot.Get(ctx).(bool)
 	IsBucketPublic := utils.ContextKeyPublicBucket.IsSet(ctx)
 	parsedAcl := utils.ContextKeyParsedAcl.Get(ctx).(auth.ACL)
+
+	if err := utils.ValidateVersionId(ctx); err != nil {
+		return &Response{
+			MetaOpts: &MetaOptions{
+				BucketOwner: parsedAcl.Owner,
+			},
+		}, err
+	}
 
 	err := c.verifyAccess(ctx, auth.AccessOptions{
 		Acl:             parsedAcl,
@@ -160,6 +177,14 @@ func (c S3ApiController) PutObjectLegalHold(ctx fiber.Ctx) (*Response, error) {
 	isRoot := utils.ContextKeyIsRoot.Get(ctx).(bool)
 	IsBucketPublic := utils.ContextKeyPublicBucket.IsSet(ctx)
 	parsedAcl := utils.ContextKeyParsedAcl.Get(ctx).(auth.ACL)
+
+	if err := utils.ValidateVersionId(ctx); err != nil {
+		return &Response{
+			MetaOpts: &MetaOptions{
+				BucketOwner: parsedAcl.Owner,
+			},
+		}, err
+	}
 
 	err := c.verifyAccess(ctx, auth.AccessOptions{
 		Acl:             parsedAcl,
@@ -289,6 +314,21 @@ func (c S3ApiController) UploadPart(ctx fiber.Ctx) (*Response, error) {
 	}
 	if readEncryption != nil {
 		defer readEncryption.CustomerKey.Destroy()
+	}
+	// aws-chunked bodies are framed and length-checked by the chunk readers
+	// (the ones implementing middlewares.ChecksumReader). A plain body has
+	// nothing but Content-Length to tell a finished upload from an aborted one.
+	//
+	// Use the raw Content-Length header, not contentLength: that variable may
+	// have been replaced by X-Amz-Decoded-Content-Length above, which describes
+	// the DECODED size. That header only applies to aws-chunked payloads, and
+	// those skip this wrapper anyway. AWS S3 ignores it on a plain body and
+	// stores Content-Length bytes, so checking against the decoded value would
+	// reject a complete upload.
+	if _, chunked := body.(middlewares.ChecksumReader); !chunked {
+		if raw, cerr := strconv.ParseInt(ctx.Get("Content-Length"), 10, 64); cerr == nil && raw > 0 {
+			body = utils.NewContentLengthReader(body, raw)
+		}
 	}
 
 	res, err := c.be.UploadPart(ctx.RequestCtx(),
@@ -733,6 +773,7 @@ func (c S3ApiController) PutObject(ctx fiber.Ctx) (*Response, error) {
 	expires := ctx.Get("Expires")
 	websiteRedirectLocation := ctx.Get("X-Amz-Website-Redirect-Location")
 	tagging := ctx.Get("x-amz-tagging")
+	storageClass := ctx.Get("X-Amz-Storage-Class")
 	legalHoldHdr := ctx.Get("X-Amz-Object-Lock-Legal-Hold")
 	lockModeHdr := ctx.Get("X-Amz-Object-Lock-Mode")
 	objLockDate := ctx.Get("X-Amz-Object-Lock-Retain-Until-Date")
@@ -847,6 +888,21 @@ func (c S3ApiController) PutObject(ctx fiber.Ctx) (*Response, error) {
 	} else {
 		body = bytes.NewReader([]byte{})
 	}
+	// aws-chunked bodies are framed and length-checked by the chunk readers
+	// (the ones implementing middlewares.ChecksumReader). A plain body has
+	// nothing but Content-Length to tell a finished upload from an aborted one.
+	//
+	// Use the raw Content-Length header, not contentLength: that variable may
+	// have been replaced by X-Amz-Decoded-Content-Length above, which describes
+	// the DECODED size. That header only applies to aws-chunked payloads, and
+	// those skip this wrapper anyway. AWS S3 ignores it on a plain body and
+	// stores Content-Length bytes, so checking against the decoded value would
+	// reject a complete upload.
+	if _, chunked := body.(middlewares.ChecksumReader); !chunked {
+		if raw, cerr := strconv.ParseInt(ctx.Get("Content-Length"), 10, 64); cerr == nil && raw > 0 {
+			body = utils.NewContentLengthReader(body, raw)
+		}
+	}
 
 	ifMatch, ifNoneMatch := utils.ParsePreconditionMatchHeaders(ctx)
 	encryptionIntent, err := c.resolveWriteEncryption(ctx, bucket)
@@ -875,6 +931,7 @@ func (c S3ApiController) PutObject(ctx fiber.Ctx) (*Response, error) {
 			ObjectLockRetainUntilDate: &objLock.RetainUntilDate,
 			ObjectLockMode:            objLock.ObjectLockMode,
 			ObjectLockLegalHoldStatus: objLock.LegalHoldStatus,
+			StorageClass:              types.StorageClass(storageClass),
 			ChecksumAlgorithm:         algorithm,
 			ChecksumCRC32:             utils.GetStringPtr(checksums[types.ChecksumAlgorithmCrc32]),
 			ChecksumCRC32C:            utils.GetStringPtr(checksums[types.ChecksumAlgorithmCrc32c]),

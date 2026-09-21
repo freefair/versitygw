@@ -630,6 +630,7 @@ func TestS3ApiController_POSTObject(t *testing.T) {
 							[]any{"eq", "$content-encoding", "gzip"},
 							[]any{"eq", "$content-language", "en-US"},
 							[]any{"eq", "$expires", "Fri, 21 Mar 2026 00:00:00 GMT"},
+							[]any{"eq", "$x-amz-storage-class", string(types.StorageClassGlacier)},
 						}),
 						"file":                  "ignored",
 						"x-amz-signature":       "ignored",
@@ -643,6 +644,7 @@ func TestS3ApiController_POSTObject(t *testing.T) {
 						"content-encoding":      "gzip",
 						"content-language":      "en-US",
 						"expires":               "Fri, 21 Mar 2026 00:00:00 GMT",
+						"x-amz-storage-class":   string(types.StorageClassGlacier),
 					},
 					FileRdr:       newMockFileReader("payload"),
 					ContentLength: int64(len("payload")),
@@ -679,6 +681,47 @@ func TestS3ApiController_POSTObject(t *testing.T) {
 						ObjectSize:    int64(len("payload")),
 						EventName:     s3event.EventObjectCreatedPost,
 						Status:        http.StatusCreated,
+					},
+				},
+			},
+		},
+		{
+			name: "default content type when field is omitted",
+			input: testInput{
+				beRes: s3response.PutObjectOutput{
+					ETag: "etag-123",
+				},
+				locals: postObjectLocalsForTest(middlewares.PostObjectResult{
+					Fields:        baseFields,
+					FileRdr:       newMockFileReader("payload"),
+					ContentLength: int64(len("payload")),
+				}),
+			},
+			output: testOutput{
+				response: &Response{
+					Headers: map[string]*string{
+						"Etag":                     utils.GetStringPtr("etag-123"),
+						"Location":                 &location,
+						"x-amz-checksum-crc32":     nil,
+						"x-amz-checksum-crc32c":    nil,
+						"x-amz-checksum-crc64nvme": nil,
+						"x-amz-checksum-sha1":      nil,
+						"x-amz-checksum-sha256":    nil,
+						"x-amz-checksum-sha512":    nil,
+						"x-amz-checksum-md5":       nil,
+						"x-amz-checksum-xxhash64":  nil,
+						"x-amz-checksum-xxhash3":   nil,
+						"x-amz-checksum-xxhash128": nil,
+						"x-amz-checksum-type":      nil,
+						"x-amz-version-id":         nil,
+					},
+					MetaOpts: &MetaOptions{
+						BucketOwner:   "root",
+						ContentLength: int64(len("payload")),
+						ObjectETag:    utils.GetStringPtr("etag-123"),
+						ObjectSize:    int64(len("payload")),
+						EventName:     s3event.EventObjectCreatedPost,
+						Status:        http.StatusNoContent,
 					},
 				},
 			},
@@ -728,6 +771,10 @@ func TestS3ApiController_POSTObject(t *testing.T) {
 						assert.Equal(t, "anon-payload", string(body))
 					}
 
+					if tt.name == "default content type when field is omitted" {
+						assert.Equal(t, defaultContentType, *putObjectInput.ContentType)
+					}
+
 					if tt.name == "successful created response" {
 						assert.Equal(t, "bucket", *putObjectInput.Bucket)
 						assert.Equal(t, "uploads/photo.jpg", *putObjectInput.Key)
@@ -737,6 +784,7 @@ func TestS3ApiController_POSTObject(t *testing.T) {
 						assert.Equal(t, "en-US", *putObjectInput.ContentLanguage)
 						assert.Equal(t, "max-age=60", *putObjectInput.CacheControl)
 						assert.Equal(t, "Fri, 21 Mar 2026 00:00:00 GMT", *putObjectInput.Expires)
+						assert.Equal(t, types.StorageClassGlacier, putObjectInput.StorageClass)
 						assert.Equal(t, int64(len("payload")), *putObjectInput.ContentLength)
 						assert.Equal(t, "project=alpha+team", *putObjectInput.Tagging)
 						assert.Equal(t, map[string]string{"owner": "alice"}, putObjectInput.Metadata)

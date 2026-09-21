@@ -213,7 +213,7 @@ func (p *Posix) TransitionLifecycleObjectGuarded(ctx context.Context, action lif
 	if err != nil {
 		return err
 	}
-	sourcePath := filepath.Join(physicalBucket, physicalObject)
+	sourcePath := p.ObjectPath(physicalBucket, physicalObject)
 	info, err := os.Stat(sourcePath)
 	if err != nil {
 		return err
@@ -528,7 +528,7 @@ func (p *Posix) RestoreLifecycleObject(ctx context.Context, input *s3.RestoreObj
 	if err != nil {
 		return err
 	}
-	if _, err := os.Stat(filepath.Join(physicalBucket, physicalObject)); errors.Is(err, fs.ErrNotExist) {
+	if _, err := os.Stat(p.ObjectPath(physicalBucket, physicalObject)); errors.Is(err, fs.ErrNotExist) {
 		if input.VersionId != nil && *input.VersionId != "" {
 			return s3err.GetNoSuchVersionErr(*input.Key, *input.VersionId)
 		}
@@ -555,7 +555,7 @@ func (p *Posix) RestoreLifecycleObject(ctx context.Context, input *s3.RestoreObj
 		return fmt.Errorf("open archived object: %w", err)
 	}
 	defer archiveFile.Close()
-	objectPath := filepath.Join(physicalBucket, physicalObject)
+	objectPath := p.ObjectPath(physicalBucket, physicalObject)
 	info, err := os.Stat(objectPath)
 	if err != nil {
 		return err
@@ -682,7 +682,7 @@ func (p *Posix) ListLifecycleReconciliationBuckets(ctx context.Context) ([]strin
 			if !p.isBucketValid(bucket) {
 				continue
 			}
-			info, err := os.Stat(bucket)
+			info, err := os.Stat(p.BucketPath(bucket))
 			if errors.Is(err, fs.ErrNotExist) {
 				continue
 			}
@@ -726,19 +726,19 @@ func (p *Posix) reconcileLifecycleArchives(ctx context.Context, bucket string, i
 		roots = append(roots, filepath.Join(p.versioningDir, bucket))
 	}
 	for _, physicalBucket := range roots {
-		if _, err := os.Stat(physicalBucket); errors.Is(err, fs.ErrNotExist) {
+		if _, err := os.Stat(p.BucketPath(physicalBucket)); errors.Is(err, fs.ErrNotExist) {
 			continue
 		} else if err != nil {
 			return err
 		}
-		err := filepath.WalkDir(physicalBucket, func(path string, entry fs.DirEntry, walkErr error) error {
+		err := filepath.WalkDir(p.BucketPath(physicalBucket), func(path string, entry fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
 				return walkErr
 			}
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			relative, err := filepath.Rel(physicalBucket, path)
+			relative, err := filepath.Rel(p.BucketPath(physicalBucket), path)
 			if err != nil || relative == "." {
 				return err
 			}

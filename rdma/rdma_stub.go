@@ -12,7 +12,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//go:build !(linux && amd64 && cgo)
+//go:build !(linux && amd64 && cgo && rdma)
 
 // Package rdma provides Go bindings to libcuobjserver.
 // This file is a stub for platforms without RDMA support.
@@ -56,9 +56,6 @@ func NewServer(ip string, port uint16, tunables *RDMATunables) (*Server, error) 
 
 // StartSession always returns errNotSupported on this platform.
 func (s *Server) StartSession() error { return errNotSupported }
-
-// InitRDMAConfig always returns errNotSupported on this platform.
-func (s *Server) InitRDMAConfig(t RDMATunables) error { return errNotSupported }
 
 // IsConnected always returns false on this platform.
 func (s *Server) IsConnected() bool { return false }

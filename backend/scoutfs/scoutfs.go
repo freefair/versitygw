@@ -18,6 +18,7 @@ import (
 	"io/fs"
 
 	"github.com/versity/versitygw/backend"
+	"github.com/versity/versitygw/backend/posix"
 	"github.com/versity/versitygw/internal/encryption"
 )
 
@@ -33,8 +34,16 @@ type ScoutfsOpts struct {
 	BucketLinks bool
 	//VersioningDir sets the version directory to enable object versioning
 	VersioningDir string
-	// NewDirPerm specifies the permission to set on newly created directories
-	NewDirPerm fs.FileMode
+	// NewDirPerm specifies the permission to set on newly created directories.
+	// An explicit zero value (0000) is valid and is preserved when set via
+	// SetNewDirPerm.
+	NewDirPerm    fs.FileMode
+	newDirPermSet bool
+	// NewFilePerm specifies the permission to set on newly created object
+	// files. Defaults to 0644 when unset; an explicit zero value (0000) is
+	// valid and is preserved when set via SetNewFilePerm.
+	NewFilePerm    fs.FileMode
+	newFilePermSet bool
 	// GlacierMode enables glacier emulation for offline files
 	GlacierMode bool
 	// DisableNoArchive prevents setting noarchive on temporary files
@@ -69,6 +78,18 @@ type ScoutfsOpts struct {
 	// ArchiveTiers enables gateway-managed POSIX archive roots in addition to
 	// ScoutFS native offline extents.
 	ArchiveTiers map[string]string
+	// ObjectLockMode selects local or none for conditional object publishes.
+	ObjectLockMode posix.ObjectLockMode
+}
+
+func (o *ScoutfsOpts) SetNewDirPerm(perm fs.FileMode) {
+	o.NewDirPerm = perm
+	o.newDirPermSet = true
+}
+
+func (o *ScoutfsOpts) SetNewFilePerm(perm fs.FileMode) {
+	o.NewFilePerm = perm
+	o.newFilePermSet = true
 }
 
 var _ backend.Backend = &ScoutFS{}

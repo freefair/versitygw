@@ -17,9 +17,12 @@ import (
 	"encoding/json"
 	"maps"
 	"strings"
+	"time"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/versity/versitygw/debuglogger"
 	"github.com/versity/versitygw/iamapi/internal/iammiddleware"
+	"github.com/versity/versitygw/iamapi/internal/iamutil"
 	"github.com/versity/versitygw/iamapi/policy"
 	"github.com/versity/versitygw/iamapi/types"
 	"github.com/versity/versitygw/internal/sigv4auth"
@@ -36,6 +39,7 @@ func (p *PrivateAPI) handleVersion(ctx fiber.Ctx) error {
 		Protocol:      ProtocolVersion,
 		MinClient:     MinClientProtocol,
 		ServerVersion: p.serverVersion,
+		AccountID:     iamutil.DefaultAccountID,
 	})
 }
 
@@ -45,14 +49,61 @@ func (p *PrivateAPI) handleDeriveSigningKey(ctx fiber.Ctx) error {
 		return errMalformedRequestBody
 	}
 
-	_, secret, err := resolvePrivateIdentity(ctx.Context(), p.store, req.AccessKeyID, req.SessionToken)
+	identity, secret, err := resolvePrivateIdentity(ctx.Context(), p.store, req.AccessKeyID, req.SessionToken)
 	if err != nil {
 		return mapResolveError(err)
 	}
 
 	derivedKey := sigv4auth.DeriveKey(secret, req.Date, req.Region, req.Service)
 
-	return ctx.JSON(DeriveSigningKeyResponse{DerivedKey: derivedKey})
+	resp := DeriveSigningKeyResponse{
+		DerivedKey:   derivedKey,
+		PrincipalArn: iammiddleware.CallerArn(*identity),
+	}
+	// The role ARN comes from the session rather than from the role the
+	// store holds now: a session outliving its role keeps authenticating,
+	// and it still belongs to the role it was minted against.
+	if identity.Session != nil {
+		resp.RoleArn = identity.Session.RoleArn
+	}
+
+	return ctx.JSON(resp)
+}
+
+// recordDataPlaneUsage records this S3 request as a use of the credential
+// that made it — an access key's GetAccessKeyLastUsed metadata, a session's
+// role's RoleLastUsed, or both for a session (its role is what AWS reports,
+// and a session has no long-term key of its own). It is the data-plane
+// counterpart of what iammiddleware.VerifyIAMAuth records for the IAM/STS
+// control plane, and is deliberately here rather than on derive-signing-key:
+// this endpoint is only reached once the gateway has verified the request's
+// signature, so an unauthenticated caller who merely knows an access key id
+// cannot refresh — or, since it would supply the credential scope, poison —
+// another identity's last-used record.
+//
+// Everything about it is best-effort: failures are logged and dropped, and a
+// gateway too old to send Region/Service records nothing at all rather than
+// storing a blank service or region.
+func (p *PrivateAPI) recordDataPlaneUsage(ctx fiber.Ctx, identity types.Identity, req EvaluatePolicyRequest) {
+	if req.Region == "" || req.Service == "" {
+		return
+	}
+
+	now := time.Now().UTC()
+	if identity.User != nil {
+		if err := p.store.RecordAccessKeyUsage(ctx.Context(), req.AccessKeyID, req.Service, req.Region, now); err != nil {
+			debuglogger.Logf("failed to record access key last-used metadata for %q: %v", req.AccessKeyID, err)
+		}
+	}
+	// identity.Role is set only when the session's role still exists and is
+	// still the one the session was minted against, so a session outliving
+	// its role records nothing rather than attributing its use to a
+	// same-named replacement — same rule as the control plane.
+	if identity.Role != nil {
+		if err := p.store.RecordRoleUsage(ctx.Context(), identity.Role.RoleName, req.Region, now); err != nil {
+			debuglogger.Logf("failed to record role last-used metadata for %q: %v", identity.Role.RoleName, err)
+		}
+	}
 }
 
 // handleResolveIdentity answers "does this access key exist, and what
@@ -82,6 +133,32 @@ func (p *PrivateAPI) handleResolveIdentity(ctx fiber.Ctx) error {
 	return ctx.JSON(ResolveIdentityResponse{Identities: identities})
 }
 
+// handleResolvePrincipals answers, for each string a bucket policy names as
+// a Principal, whether it resolves to something that exists — reporting only
+// the ones that do not, so a valid policy's principals disclose nothing.
+func (p *PrivateAPI) handleResolvePrincipals(ctx fiber.Ctx) error {
+	var req ResolvePrincipalsRequest
+	if err := json.Unmarshal(ctx.Body(), &req); err != nil {
+		return errMalformedRequestBody
+	}
+
+	invalid := []string{}
+	for _, principal := range req.Principals {
+		resolves, err := principalResolves(ctx.Context(), p.store, iamutil.DefaultAccountID, principal)
+		if err != nil {
+			// A store fault, not a verdict on the principal — errorHandler
+			// renders it as a 500 so the gateway reports the service as
+			// broken rather than the policy as malformed.
+			return err
+		}
+		if !resolves {
+			invalid = append(invalid, principal)
+		}
+	}
+
+	return ctx.JSON(ResolvePrincipalsResponse{Invalid: invalid})
+}
+
 // identityKindWireValue converts identityKind to its wire representation.
 func identityKindWireValue(k identityKind) string {
 	if k == identityKindSession {
@@ -100,6 +177,8 @@ func (p *PrivateAPI) handleEvaluatePolicy(ctx fiber.Ctx) error {
 	if err != nil {
 		return mapResolveError(err)
 	}
+
+	p.recordDataPlaneUsage(ctx, *identity, req)
 
 	condition := conditionContextFor(*identity, req.Condition)
 

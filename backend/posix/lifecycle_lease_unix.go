@@ -50,7 +50,7 @@ func (p *Posix) AcquireLifecycleLease(ctx context.Context, bucket string) (io.Cl
 	if err := p.requireLifecycleBucket(bucket); err != nil {
 		return nil, err
 	}
-	directory := filepath.Join(bucket, MetaTmpDir)
+	directory := p.ObjectPath(bucket, MetaTmpDir)
 	if err := os.MkdirAll(directory, p.newDirPerm); err != nil {
 		return nil, fmt.Errorf("create lifecycle lock directory: %w", err)
 	}
@@ -165,70 +165,21 @@ func runLifecycleLockProbe(path string) int {
 	return lifecycleProbeAcquiredExit
 }
 
-func (p *Posix) acquireObjectMutationLock(ctx context.Context, bucket, key string) (func(), error) {
-	if ctx.Value(ctxKeyObjectMutationHeld) != nil {
-		return func() {}, nil
-	}
+// acquireAtomicObjectLock retains ScoutFS coordination across mounts, where
+// advisory record locks do not provide the required exclusion.
+func (p *Posix) acquireAtomicObjectLock(ctx context.Context, bucket, key string) (func(), error) {
 	digest := sha256.Sum256([]byte(bucket + "\x00" + key))
-	local := p.mutationLocks[digest[0]]
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-local:
-	}
-	localHeld := true
-	defer func() {
-		if localHeld {
-			local <- struct{}{}
-		}
-	}()
-
-	directory := filepath.Join(bucket, MetaTmpDir, "object-locks")
+	directory := p.ObjectPath(bucket, filepath.Join(MetaTmpDir, "object-locks"))
 	if err := os.MkdirAll(directory, p.newDirPerm); err != nil {
 		return nil, fmt.Errorf("create object mutation lock directory: %w", err)
 	}
-	lockPath := filepath.Join(directory, hex.EncodeToString(digest[:])+".lock")
-	if p.atomicFileLocks {
-		absolutePath, err := absoluteAtomicLockPath(lockPath)
-		if err != nil {
-			return nil, err
-		}
-		lease, err := acquireAtomicFileLock(ctx, absolutePath, true)
-		if err != nil {
-			return nil, fmt.Errorf("acquire object mutation atomic file lock: %w", err)
-		}
-		localHeld = false
-		return func() {
-			_ = lease.Close()
-			local <- struct{}{}
-		}, nil
-	}
-	file, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	lockPath, err := absoluteAtomicLockPath(filepath.Join(directory, hex.EncodeToString(digest[:])+".lock"))
 	if err != nil {
-		return nil, fmt.Errorf("open object mutation lock: %w", err)
+		return nil, err
 	}
-	lock := unix.Flock_t{Type: unix.F_WRLCK, Whence: 0, Start: 0, Len: 0}
-	for {
-		err = unix.FcntlFlock(file.Fd(), unix.F_SETLK, &lock)
-		if err == nil {
-			break
-		}
-		if !errors.Is(err, unix.EACCES) && !errors.Is(err, unix.EAGAIN) {
-			_ = file.Close()
-			return nil, fmt.Errorf("acquire object mutation fcntl lock: %w", err)
-		}
-		select {
-		case <-ctx.Done():
-			_ = file.Close()
-			return nil, ctx.Err()
-		case <-time.After(25 * time.Millisecond):
-		}
+	lease, err := acquireAtomicFileLock(ctx, lockPath, true)
+	if err != nil {
+		return nil, fmt.Errorf("acquire object mutation atomic file lock: %w", err)
 	}
-	localHeld = false
-	return func() {
-		unlock := unix.Flock_t{Type: unix.F_UNLCK, Whence: 0, Start: 0, Len: 0}
-		_ = unix.FcntlFlock(file.Fd(), unix.F_SETLK, &unlock)
-		_ = file.Close()
-		local <- struct{}{}
-	}, nil
+	return func() { _ = lease.Close() }, nil
 }

@@ -54,6 +54,10 @@ CUOBJCLIENT_WRAPPER_LIB=rdma/libcuobjclientwrapper.a
 CUOBJCLIENT_CGO_CFLAGS=-I$(CUOBJ_CLIENT_INC_DIR) -I$(CUOBJ_CUDA_INC_DIR)
 CUOBJCLIENT_CGO_LDFLAGS=-L$(CUOBJ_LIB_DIR) -Wl,-rpath,$(CUOBJ_LIB_DIR)
 HOSTCLIENT_WRAPPER_LIB=rdma/libhostclientwrapper.a
+RCSERVER_LIB=rdma/librcserver.a
+RCSERVER_SRCS=$(wildcard cuwrapper/rc/*.cpp)
+RCSERVER_OBJS=$(RCSERVER_SRCS:.cpp=.o)
+RCSERVER_CXXFLAGS=-fPIC -std=c++17 -Icuwrapper/rc
 
 VERSION := $(shell if test -e VERSION; then cat VERSION; else git describe --abbrev=0 --tags HEAD; fi)
 BUILD := $(shell git rev-parse --short HEAD || echo release-rpm)
@@ -70,7 +74,7 @@ $(BIN):
 	$(GOBUILD) $(LDFLAGS) -o $(BIN) cmd/$(BIN)/*.go
 
 $(VGWRDMA_WRAPPER_LIB): cuwrapper/cuobjserver_wrapper.cpp cuwrapper/cuobjserver_wrapper.h
-	$(CXX) -c -fPIC \
+	$(CXX) -c -fPIC -std=c++17 \
 		-I$(CUOBJ_SERVER_INC_DIR) -Icuwrapper \
 		-o cuwrapper/cuobjserver_wrapper.o \
 		cuwrapper/cuobjserver_wrapper.cpp
@@ -93,12 +97,21 @@ $(HOSTCLIENT_WRAPPER_LIB): cuwrapper/rdma_host_client_wrapper.cpp cuwrapper/rdma
 	$(AR) rcs $(HOSTCLIENT_WRAPPER_LIB) cuwrapper/rdma_host_client_wrapper.o
 	rm -f cuwrapper/rdma_host_client_wrapper.o
 
+$(RCSERVER_LIB): $(RCSERVER_OBJS)
+	$(AR) rcs $@ $^
+	rm -f $(RCSERVER_OBJS)
+
+cuwrapper/rc/%.o: cuwrapper/rc/%.cpp
+	$(CXX) $(RCSERVER_CXXFLAGS) -c -o $@ $<
+
+.INTERMEDIATE: $(RCSERVER_OBJS)
+
 .PHONY: vgwrdma
-vgwrdma: $(VGWRDMA_WRAPPER_LIB)
+vgwrdma: $(VGWRDMA_WRAPPER_LIB) $(RCSERVER_LIB)
 	CGO_ENABLED=1 \
 	CGO_CFLAGS="$(VGWRDMA_RDMA_CGO_CFLAGS)" \
 	CGO_LDFLAGS="$(VGWRDMA_RDMA_CGO_LDFLAGS)" \
-		$(GOBUILD) -buildvcs=false $(LDFLAGS) -o $(VGWRDMA_BIN) $(VGWRDMA_CMD)
+		$(GOBUILD) -buildvcs=false -tags rdma $(LDFLAGS) -o $(VGWRDMA_BIN) $(VGWRDMA_CMD)
 
 .PHONY: cuobjtest
 cuobjtest: cuobjtest-gpu
@@ -108,12 +121,12 @@ cuobjtest-gpu: $(CUOBJCLIENT_WRAPPER_LIB)
 	CGO_ENABLED=1 \
 	CGO_CFLAGS="$(CUOBJCLIENT_CGO_CFLAGS)" \
 	CGO_LDFLAGS="$(CUOBJCLIENT_CGO_LDFLAGS)" \
-		$(GOBUILD) -buildvcs=false $(LDFLAGS) -o $(CUOBJTEST_BIN) $(CUOBJTEST_CMD)
+		$(GOBUILD) -buildvcs=false -tags rdma $(LDFLAGS) -o $(CUOBJTEST_BIN) $(CUOBJTEST_CMD)
 
 .PHONY: cuobjtest-host
 cuobjtest-host: $(HOSTCLIENT_WRAPPER_LIB)
 	CGO_ENABLED=1 \
-		$(GOBUILD) -buildvcs=false -tags $(CUOBJTEST_HOST_TAG) $(LDFLAGS) -o $(CUOBJTEST_BIN) $(CUOBJTEST_CMD)
+		$(GOBUILD) -buildvcs=false -tags "rdma $(CUOBJTEST_HOST_TAG)" $(LDFLAGS) -o $(CUOBJTEST_BIN) $(CUOBJTEST_CMD)
 
 .PHONY: vgwrdma-builder-image
 vgwrdma-builder-image:
@@ -147,8 +160,12 @@ testbin:
 	$(GOBUILD) $(LDFLAGS) -o $(BIN) -cover -race cmd/$(BIN)/*.go
 
 .PHONY: test
-test: 
+test:
 	$(GOTEST) ./...
+
+.PHONY: rdmatest
+rdmatest: $(VGWRDMA_WRAPPER_LIB) $(CUOBJCLIENT_WRAPPER_LIB) $(HOSTCLIENT_WRAPPER_LIB) $(RCSERVER_LIB)
+	$(GOTEST) -tags rdma ./...
 
 .PHONY: check
 check:
@@ -171,6 +188,7 @@ cleanall: clean
 	rm -f $(VGWRDMA_WRAPPER_LIB)
 	rm -f $(CUOBJCLIENT_WRAPPER_LIB)
 	rm -f $(HOSTCLIENT_WRAPPER_LIB)
+	rm -f $(RCSERVER_LIB)
 	rm -f versitygw-*.tar
 	rm -f versitygw-*.tar.gz
 

@@ -26,7 +26,7 @@ func (p *Posix) AuditEncryption(ctx context.Context) (encryption.Inventory, erro
 			inventory.ActiveKeyReferences[name] = referencer.ActiveKeyReference()
 		}
 	}
-	entries, err := os.ReadDir(".")
+	entries, err := os.ReadDir(p.rootPath())
 	if err != nil {
 		return inventory, fmt.Errorf("read backend root for encryption inventory: %w", err)
 	}
@@ -94,7 +94,7 @@ func (p *Posix) auditBucketEncryption(ctx context.Context, bucket string, provid
 		for _, upload := range result.Uploads {
 			digest := sha256.Sum256([]byte(upload.Key))
 			uploadPath := filepath.Join(MetaTmpMultipartDir, fmt.Sprintf("%x", digest), upload.UploadID)
-			parts, err := os.ReadDir(filepath.Join(bucket, uploadPath))
+			parts, err := os.ReadDir(p.ObjectPath(bucket, uploadPath))
 			if errors.Is(err, fs.ErrNotExist) {
 				continue
 			}
@@ -123,7 +123,7 @@ func (p *Posix) auditEncryptedPath(ctx context.Context, physicalBucket, physical
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	path := filepath.Join(physicalBucket, physicalObject)
+	path := p.ObjectPath(physicalBucket, physicalObject)
 	manifest, err := p.loadArchiveManifest(physicalBucket, physicalObject)
 	if err != nil {
 		inventory.InvalidContainers++
